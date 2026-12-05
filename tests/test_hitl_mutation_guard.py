@@ -32,6 +32,7 @@ def _enable_mutates_for_hitl_tests(monkeypatch: Any, tmp_path: Path) -> None:
     lines = []
     for k, (fmt, _unit) in run_mutation._FINANCIAL_LIMIT_META.items():
         lines.append(f"{k} = {10**15 if fmt == 'int64' else 1e12}")
+    lines.extend(["[policy]", "allow_account_budget_fallback = true"])
     permissive_fin_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     monkeypatch.setenv("GOOGLE_ADS_FINANCIAL_LIMITS_FILE", str(permissive_fin_file))
 

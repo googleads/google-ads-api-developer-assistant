@@ -48,7 +48,12 @@ _PROTECTED_CREDENTIAL_FILES = frozenset(
     }
 )
 _PROTECTED_DENY_FILES = frozenset(
-    {"last_dry_run.json", ".last_dry_run.lock", "mutation_audit.jsonl"}
+    {
+        "last_dry_run.json",
+        ".last_dry_run.lock",
+        "mutation_audit.jsonl",
+        "financial_spend_ledger.jsonl",
+    }
 )
 _PROTECTED_ASK_FILES = frozenset(
     {
@@ -112,7 +117,7 @@ _SHELL_INSPECT_RE = re.compile(
     r"\.(?:py|sh|bash|php|rb|js|mjs|cjs|ts)\b|"
     r"run_mutation|config_init|hook_guard|sitecustomize|AGENTS\.md|set_financial_limits|"
     r"create_(?:account|campaign|ad_group|ad|pmax_webpage_filter)|"
-    r"assistant_config|financial_limits|last_dry_run|mutation_audit|hooks\.json|"
+    r"assistant_config|financial_limits|last_dry_run|mutation_audit|financial_spend_ledger|hooks\.json|"
     r"mcp_config|\.mcp\.json|sidecar\.json|plugin\.json|server\.py|\.a2a_token|"
     r"\b(?:curl|wget|http|httpie|xh|sed|perl|awk|gawk|mawk|nawk|patch|ed|ex|find|"
     r"tee|cp|mv|install|ln|rm|truncate|dd|rsync|eval|exec|env|xargs|source|"

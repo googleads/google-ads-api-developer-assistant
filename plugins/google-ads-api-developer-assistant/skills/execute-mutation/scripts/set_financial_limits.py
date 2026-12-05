@@ -6,10 +6,11 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import tomllib
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 FINANCIAL_LIMITS_FILENAME = "financial_limits"
 MAX_INT64 = (1 << 63) - 1  # 9223372036854775807
@@ -1308,10 +1309,15 @@ def resolve_limit_keys(raw_key: str) -> List[str]:
     return [primary]
 
 
+_RESERVED_POLICY_TABLES = frozenset({"policy", "currency", "customer"})
+
+
 def flatten_toml_limits(parsed_toml: Dict[str, Any]) -> Dict[str, Any]:
     """Flattens nested TOML table dicts into `'Service.field'` keys."""
     flat: Dict[str, Any] = {}
     for k, v in parsed_toml.items():
+        if str(k).strip().lower() in _RESERVED_POLICY_TABLES:
+            continue
         if isinstance(v, dict):
             for sub_k, sub_v in v.items():
                 if not isinstance(sub_v, dict):
@@ -1614,6 +1620,226 @@ def parse_financial_limits(raw_text: str) -> Dict[str, Union[int, float]]:
         _PARSED_LIMITS_CACHE.clear()
     _PARSED_LIMITS_CACHE[cache_key] = dict(limits)
     return dict(limits)
+
+
+DEFAULT_FINANCIAL_POLICY: Dict[str, Any] = {
+    "account_currency": "",
+    "require_currency_match": True,
+    "max_batch_total_micros": 0,
+    "max_batch_total_currency_units": 0.0,
+    "max_rolling_24h_micros": 0,
+    "min_target_roas": 0.5,
+    "min_target_roas_multiplier": 0.5,
+    "allow_uncapped_bidding": False,
+    "allow_infinite_account_budgets": False,
+    "allow_account_budget_fallback": False,
+    "allow_budget_recommendations": False,
+    "allow_unhydrated_spend_activation": False,
+    "allow_spend_multipliers": False,
+    "require_typed_challenge": False,
+}
+
+_ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+
+
+def _parse_scoped_limit_table(
+    raw_table: Dict[str, Any],
+) -> Tuple[Dict[str, Union[int, float]], Set[str]]:
+    """Parses a `[currency.<ISO>]` or `[customer.<CID>]` sub-table."""
+    scoped: Dict[str, Union[int, float]] = {}
+    locked: Set[str] = set()
+    flat = flatten_toml_limits(raw_table)
+    for raw_k, raw_v in flat.items():
+        k_str = str(raw_k).strip()
+        if isinstance(raw_v, str) and raw_v.strip().upper() == "LOCKED":
+            try:
+                for ck in resolve_limit_keys(k_str):
+                    locked.add(ck)
+            except (KeyError, ValueError):
+                locked.add(k_str)
+            continue
+        try:
+            for ck in resolve_limit_keys(k_str):
+                spec = FINANCIAL_LIMIT_SPECS[ck]
+                parsed_val = _coerce_parsed_limit_value(raw_v, spec["api_format"])
+                if parsed_val is not None:
+                    scoped[ck] = parsed_val
+                    if float(parsed_val) == 0.0:
+                        locked.add(ck)
+        except (KeyError, OverflowError, TypeError, ValueError):
+            continue
+    return scoped, locked
+
+
+def parse_financial_policy(raw_text: str) -> Dict[str, Any]:
+    """Parses `[policy]`, `[currency.<ISO>]`, `[customer.<CID>]`, and explicit locks."""
+    policy: Dict[str, Any] = dict(DEFAULT_FINANCIAL_POLICY)
+    policy["currency_limits"] = {}
+    policy["customer_limits"] = {}
+    policy["explicitly_locked_keys"] = set()
+    if not raw_text or not raw_text.strip():
+        return policy
+
+    loaded: Dict[str, Any] = {}
+    try:
+        parsed_toml = tomllib.loads(raw_text)
+        if isinstance(parsed_toml, dict):
+            loaded = parsed_toml
+    except (tomllib.TOMLDecodeError, TypeError, ValueError):
+        return policy
+
+    raw_pol = loaded.get("policy")
+    if isinstance(raw_pol, dict):
+        raw_cur = str(raw_pol.get("account_currency", "") or "").strip().upper()
+        if _ISO_CURRENCY_RE.fullmatch(raw_cur):
+            policy["account_currency"] = raw_cur
+        for b_key in (
+            "require_currency_match",
+            "allow_uncapped_bidding",
+            "allow_infinite_account_budgets",
+            "allow_account_budget_fallback",
+            "allow_budget_recommendations",
+            "allow_unhydrated_spend_activation",
+            "allow_spend_multipliers",
+            "require_typed_challenge",
+        ):
+            if isinstance(raw_pol.get(b_key), bool):
+                policy[b_key] = raw_pol[b_key]
+        for i_key in ("max_batch_total_micros", "max_rolling_24h_micros"):
+            val = _coerce_parsed_limit_value(raw_pol.get(i_key), "int64")
+            if val is not None:
+                policy[i_key] = int(val)
+        for f_key in (
+            "max_batch_total_currency_units",
+            "min_target_roas",
+            "min_target_roas_multiplier",
+        ):
+            val = _coerce_parsed_limit_value(raw_pol.get(f_key), "double")
+            if val is not None:
+                policy[f_key] = float(val)
+
+    raw_currencies = loaded.get("currency")
+    if isinstance(raw_currencies, dict):
+        for iso_k, tbl in raw_currencies.items():
+            iso_clean = str(iso_k).strip().upper()
+            if _ISO_CURRENCY_RE.fullmatch(iso_clean) and isinstance(tbl, dict):
+                scoped_map, scoped_locks = _parse_scoped_limit_table(tbl)
+                policy["currency_limits"][iso_clean] = scoped_map
+                policy["explicitly_locked_keys"].update(
+                    f"currency:{iso_clean}:{lk}" for lk in scoped_locks
+                )
+
+    raw_customers = loaded.get("customer")
+    if isinstance(raw_customers, dict):
+        for cid_k, tbl in raw_customers.items():
+            cid_clean = re.sub(r"\D+", "", str(cid_k))
+            if cid_clean and isinstance(tbl, dict):
+                scoped_map, scoped_locks = _parse_scoped_limit_table(tbl)
+                policy["customer_limits"][cid_clean] = scoped_map
+                policy["explicitly_locked_keys"].update(
+                    f"customer:{cid_clean}:{lk}" for lk in scoped_locks
+                )
+
+    # Track explicit "LOCKED" directives (always) and explicit `= 0` entries in
+    # sparse override files (fewer than all 120 default template keys).
+    top_flat = flatten_toml_limits(loaded)
+    is_sparse_file = len(top_flat) < len(FINANCIAL_LIMIT_SPECS)
+    for raw_k, raw_v in top_flat.items():
+        k_str = str(raw_k).strip()
+        is_locked_str = isinstance(raw_v, str) and raw_v.strip().upper() == "LOCKED"
+        is_explicit_zero = (
+            is_sparse_file
+            and not isinstance(raw_v, bool)
+            and isinstance(raw_v, (int, float))
+            and float(raw_v) == 0.0
+        )
+        if is_locked_str or is_explicit_zero:
+            try:
+                for ck in resolve_limit_keys(k_str):
+                    policy["explicitly_locked_keys"].add(ck)
+            except (KeyError, ValueError):
+                policy["explicitly_locked_keys"].add(k_str)
+
+    return policy
+
+
+def read_financial_policy(
+    config_dir: Optional[str] = None,
+    config_file: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Reads financial policy metadata from the active `financial_limits` file."""
+    for candidate in get_financial_limits_paths(
+        config_dir=config_dir, config_file=config_file
+    ):
+        if os.path.isfile(candidate):
+            try:
+                with open(candidate, "r", encoding="utf-8") as f:
+                    return parse_financial_policy(f.read()), candidate
+            except OSError:
+                continue
+    return parse_financial_policy(""), None
+
+
+def resolve_scoped_limits(
+    base_limits: Dict[str, Union[int, float]],
+    policy: Optional[Dict[str, Any]],
+    customer_id: str = "",
+    currency_code: str = "",
+    config_path: Optional[str] = None,
+) -> Tuple[Dict[str, Union[int, float]], Set[str], Optional[str]]:
+    """Resolves customer/currency-scoped financial limits and validates currency binding."""
+    eff_limits = dict(base_limits)
+    pol = policy if isinstance(policy, dict) else {}
+    raw_locks = pol.get("explicitly_locked_keys")
+    eff_locks: Set[str] = set(raw_locks) if isinstance(raw_locks, (set, list)) else set()
+    cfg_display = config_path or "config/financial_limits"
+
+    cid_clean = re.sub(r"\D+", "", str(customer_id or ""))
+    cur_clean = str(currency_code or "").strip().upper()
+    cust_tables = pol.get("customer_limits") or {}
+    curr_tables = pol.get("currency_limits") or {}
+
+    matched_scope = False
+    if cur_clean and cur_clean in curr_tables:
+        eff_limits.update(curr_tables[cur_clean])
+        prefix = f"currency:{cur_clean}:"
+        eff_locks.update(
+            lk[len(prefix) :] for lk in list(eff_locks) if lk.startswith(prefix)
+        )
+        matched_scope = True
+    if cid_clean and cid_clean in cust_tables:
+        eff_limits.update(cust_tables[cid_clean])
+        prefix = f"customer:{cid_clean}:"
+        eff_locks.update(
+            lk[len(prefix) :] for lk in list(eff_locks) if lk.startswith(prefix)
+        )
+        matched_scope = True
+
+    if cur_clean and not matched_scope:
+        configured_cur = str(pol.get("account_currency", "") or "").strip().upper()
+        if configured_cur:
+            if cur_clean != configured_cur:
+                return (
+                    eff_limits,
+                    eff_locks,
+                    "BLOCKED BY FINANCIAL CURRENCY MISMATCH (HITL GUARD): "
+                    f"Target account currency '{cur_clean}' (customer '{cid_clean or 'unknown'}') "
+                    f"does not match configured account_currency '{configured_cur}' in "
+                    f"{cfg_display}. Add a [currency.{cur_clean}] or [customer.{cid_clean}] "
+                    "section in config/financial_limits before executing financial mutations.",
+                )
+        elif pol.get("require_currency_match", True):
+            return (
+                eff_limits,
+                eff_locks,
+                "BLOCKED BY UNSCOPED FINANCIAL CURRENCY (HITL GUARD): "
+                f"Target account currency '{cur_clean}' (customer '{cid_clean or 'unknown'}') "
+                f"is not explicitly bound in {cfg_display}. Declare [currency.{cur_clean}], "
+                f"[customer.{cid_clean}], or [policy] account_currency = \"{cur_clean}\" "
+                "to prevent cross-currency unit arbitrage.",
+            )
+
+    return eff_limits, eff_locks, None
 
 
 def read_financial_limits(

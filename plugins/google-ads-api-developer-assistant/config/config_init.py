@@ -3953,6 +3953,7 @@ _PROTECTED_DENY_FILES = frozenset({
     "last_dry_run.json",
     ".last_dry_run.lock",
     "mutation_audit.jsonl",
+    "financial_spend_ledger.jsonl",
 })
 _PROTECTED_ASK_FILES = frozenset({
     "assistant_config",
@@ -4005,7 +4006,7 @@ _FILE_WRITE_TOOLS = frozenset({
 
 _GUARD_OVERRIDE_ENV_RE = re.compile(
     r"(?:^|[;&|\n(\s])(?:export\s+|env\s+(?:-[^\s]+\s+)*)?"
-    r"(GOOGLE_ADS_(?:FINANCIAL_LIMITS_FILE|MUTATION_AUDIT_LOG|MUTATION_RECEIPT_PATH|"
+    r"(GOOGLE_ADS_(?:FINANCIAL_LIMITS_FILE|FINANCIAL_SPEND_LEDGER|MUTATION_AUDIT_LOG|MUTATION_RECEIPT_PATH|"
     r"ASSISTANT_CONFIG_DIR|EXECUTE_MUTATES|ALLOW_TIER1_FINANCIAL_MUTATES|ASSISTANT_ENABLED))\s*="
 )
 _PYTHON_SELF_ELEVATION_RE = re.compile(
@@ -4909,10 +4910,9 @@ def _glob_hits_protected_basenames(
                     if p in protected_names and fnmatch.fnmatchcase(p.lower(), tok_base):
                         hits.add(p)
             elif tok_dir.endswith("saved/logs") or tok_dir == "saved/logs":
-                if "mutation_audit.jsonl" in protected_names and fnmatch.fnmatchcase(
-                    "mutation_audit.jsonl", tok_base
-                ):
-                    hits.add("mutation_audit.jsonl")
+                for p in ("mutation_audit.jsonl", "financial_spend_ledger.jsonl"):
+                    if p in protected_names and fnmatch.fnmatchcase(p.lower(), tok_base):
+                        hits.add(p)
             elif tok_dir.endswith("/config") or tok_dir == "config":
                 for p in ("assistant_config", "financial_limits", "google-ads.yaml"):
                     if p in protected_names and fnmatch.fnmatchcase(p.lower(), tok_base):

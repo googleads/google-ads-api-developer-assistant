@@ -2,6 +2,7 @@
 """Executes Google Ads mutations with Dry-Run Receipt, HITL Gate & Audit Log."""
 
 import argparse
+import ast
 import contextlib
 import datetime
 import enum
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 import uuid
 
 _MESSAGE_TO_DICT: Any = None
@@ -49,6 +50,7 @@ def _get_message_to_dict() -> Any:
 
 RECEIPT_FILENAME = "last_dry_run.json"
 AUDIT_LOG_FILENAME = "mutation_audit.jsonl"
+FINANCIAL_SPEND_LEDGER_FILENAME = "financial_spend_ledger.jsonl"
 ASSISTANT_CONFIG_FILENAME = "assistant_config"
 EXECUTE_MUTATES_FILENAME = ASSISTANT_CONFIG_FILENAME
 FINANCIAL_LIMITS_FILENAME = "financial_limits"
@@ -569,12 +571,453 @@ def _infer_services_from_text(text: str) -> List[str]:
     return found
 
 
+_ADDITIVE_BATCH_FIELDS = frozenset({
+    "amount_micros",
+    "total_amount_micros",
+    "budget_amount_micros",
+    "new_budget_amount_micros",
+    "new_campaign_budget_amount_micros",
+    "recommended_budget_amount_micros",
+    "target_spend_micros",
+    "spending_limit_micros",
+    "proposed_spending_limit_micros",
+    "approved_spending_limit_micros",
+    "transaction_amount_micros",
+    "conversion_value",
+    "adjusted_value",
+    "value",
+})
+_GLOBAL_FALLBACK_EXCLUDED_SERVICES = frozenset({
+    "AccountBudgetProposalService",
+    "BillingSetupService",
+    "PaymentsAccountService",
+})
+_GLOBAL_FALLBACK_EXCLUDED_FIELDS = frozenset({
+    "proposed_spending_limit_micros",
+    "approved_spending_limit_micros",
+    "spending_limit_micros",
+})
+_INFINITE_LIMIT_TYPE_KEYS = frozenset({
+    "proposed_spending_limit_type",
+    "approved_spending_limit_type",
+    "spending_limit_type",
+})
+_FINANCIAL_RECOMMENDATION_TYPES = frozenset({
+    "CAMPAIGN_BUDGET",
+    "FORECASTING_CAMPAIGN_BUDGET",
+    "MARGINAL_ROI_CAMPAIGN_BUDGET",
+    "MOVE_UNUSED_BUDGET",
+    "MAXIMIZE_CONVERSIONS_OPT_IN",
+    "MAXIMIZE_CLICKS_OPT_IN",
+    "MAXIMIZE_CONVERSION_VALUE_OPT_IN",
+    "TARGET_CPA_OPT_IN",
+    "TARGET_ROAS_OPT_IN",
+    "ENHANCED_CPC_OPT_IN",
+    "RAISE_TARGET_CPA",
+    "LOWER_TARGET_ROAS",
+    "RAISE_TARGET_CPA_BID_TOO_LOW",
+    "UPGRADE_SMART_SHOPPING_CAMPAIGN_TO_PERFORMANCE_MAX",
+})
+
+
+def _payload_has_numeric_financial_field(obj: Any, depth: int = 0) -> bool:
+    """Returns True if obj contains any numeric tracked financial or *_micros field."""
+    if depth > 12:
+        return False
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).strip().lower()
+            if (
+                (kl.endswith("_micros") or kl in _ALL_TRACKED_FIELD_NAMES)
+                and _coerce_numeric(v) is not None
+            ):
+                return True
+            if _payload_has_numeric_financial_field(v, depth + 1):
+                return True
+    elif isinstance(obj, list):
+        return any(
+            _payload_has_numeric_financial_field(item, depth + 1)
+            for item in obj
+        )
+    return False
+
+
+def _format_currency_amount(
+    amount: float, currency_code: Optional[str] = None
+) -> str:
+    """Formats a monetary amount with ISO currency code when known, else '$'."""
+    cur = str(currency_code or "").strip().upper()
+    if cur and re.fullmatch(r"[A-Z]{3}", cur):
+        return f"{cur} {amount:,.2f}"
+    return f"${amount:,.2f}"
+
+
+def detect_non_numeric_financial_risks(
+    rpc_calls: Optional[List[Dict[str, Any]]] = None,
+    hydrated_state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Detects non-numeric spend levers (uncapped bids, INFINITE budgets, unpause,
+    shared-budget re-link, opaque apply_recommendation, end_date/network multipliers).
+    """
+    flags: List[str] = []
+    details: List[str] = []
+    hydrated_amounts: List[Tuple[str, str, float]] = []
+    h_state = hydrated_state if isinstance(hydrated_state, dict) else {}
+
+    def _add(flag: str, detail: str) -> None:
+        if flag not in flags:
+            flags.append(flag)
+        if detail not in details:
+            details.append(detail)
+
+    def _inspect_node(
+        obj: Any, svc_canon: str, method_low: str, in_update: bool = False, depth: int = 0
+    ) -> None:
+        if depth > 12:
+            return
+        if isinstance(obj, dict):
+            # Track update_mask hints alongside update payload
+            raw_mask = obj.get("update_mask")
+            mask_paths: Set[str] = set()
+            if isinstance(raw_mask, str):
+                mask_paths = {
+                    p.strip().lower() for p in raw_mask.split(",") if p.strip()
+                }
+            elif isinstance(raw_mask, dict) and isinstance(raw_mask.get("paths"), list):
+                mask_paths = {
+                    str(p).strip().lower() for p in raw_mask["paths"] if str(p).strip()
+                }
+
+            for k, v in obj.items():
+                kl = str(k).strip().lower()
+                # F3: AccountBudgetProposal INFINITE spending limit
+                if kl in _INFINITE_LIMIT_TYPE_KEYS:
+                    if (
+                        (isinstance(v, str) and v.strip().upper() == "INFINITE")
+                        or (isinstance(v, int) and not isinstance(v, bool) and v == 2)
+                    ):
+                        _add(
+                            "INFINITE_ACCOUNT_BUDGET",
+                            f"{svc_canon or 'AccountBudgetProposalService'}.{kl}=INFINITE removes account spending cap",
+                        )
+
+                # F3: Uncapped Smart Bidding (maximize_conversions / maximize_conversion_value / target_spend)
+                if kl == "maximize_conversions" and isinstance(v, dict):
+                    cpa = _coerce_numeric(v.get("target_cpa_micros"))
+                    if cpa is None or cpa <= 0:
+                        _add(
+                            "UNCAPPED_BIDDING",
+                            "MaximizeConversions configured without a positive target_cpa_micros cap",
+                        )
+                elif kl == "maximize_conversion_value" and isinstance(v, dict):
+                    roas = _coerce_numeric(v.get("target_roas"))
+                    if roas is None or roas <= 0:
+                        _add(
+                            "UNCAPPED_BIDDING",
+                            "MaximizeConversionValue configured without a positive target_roas floor",
+                        )
+                elif kl == "target_spend" and isinstance(v, dict):
+                    ceil = _coerce_numeric(v.get("cpc_bid_ceiling_micros"))
+                    tsp = _coerce_numeric(v.get("target_spend_micros"))
+                    if (ceil is None or ceil <= 0) and (tsp is None or tsp <= 0):
+                        _add(
+                            "UNCAPPED_BIDDING",
+                            "TargetSpend configured without cpc_bid_ceiling_micros or target_spend_micros",
+                        )
+
+                # F4 & F9: Campaign updates (unpause, shared-budget relink, end_date clear, network expansion)
+                next_in_update = in_update or kl == "update"
+                is_campaign_ctx = (
+                    svc_canon == "CampaignService"
+                    or "campaign_operation" in obj
+                    or kl == "campaign_operation"
+                    or (
+                        isinstance(obj.get("resource_name"), str)
+                        and "/campaigns/" in str(obj.get("resource_name"))
+                    )
+                )
+                if next_in_update and (is_campaign_ctx or svc_canon == "CampaignService"):
+                    if kl == "status" and (
+                        (isinstance(v, str) and v.strip().upper() == "ENABLED")
+                        or (isinstance(v, int) and not isinstance(v, bool) and v == 2)
+                    ):
+                        rn = str(obj.get("resource_name", "") or "")
+                        camp_meta = (h_state.get("campaigns") or {}).get(rn, {})
+                        bud_m = _coerce_numeric(camp_meta.get("budget_amount_micros"))
+                        if bud_m is not None and bud_m > 0:
+                            hydrated_amounts.append(
+                                ("CampaignBudgetService.amount_micros", "amount_micros", bud_m)
+                            )
+                            _add(
+                                "DORMANT_CAMPAIGN_ACTIVATION",
+                                f"Enabling campaign '{rn or 'target'}' activates hydrated daily budget {int(bud_m)} micros",
+                            )
+                        else:
+                            _add(
+                                "DORMANT_CAMPAIGN_ACTIVATION",
+                                f"Enabling campaign '{rn or 'target'}' activates live ad spend with unhydrated budget",
+                            )
+                    if kl == "campaign_budget" and isinstance(v, str) and v.strip():
+                        bud_meta = (h_state.get("budgets") or {}).get(v.strip(), {})
+                        bud_m = _coerce_numeric(bud_meta.get("amount_micros"))
+                        shared_cnt = int(bud_meta.get("enabled_campaign_count", 0) or 0)
+                        if bud_m is not None and bud_m > 0:
+                            hydrated_amounts.append(
+                                ("CampaignBudgetService.amount_micros", "amount_micros", bud_m)
+                            )
+                            _add(
+                                "SHARED_BUDGET_RELINK",
+                                f"Attaching campaign to existing budget '{v.strip()}' ({int(bud_m)} micros, {shared_cnt} enabled campaigns)",
+                            )
+                        else:
+                            _add(
+                                "SHARED_BUDGET_RELINK",
+                                f"Attaching campaign to existing budget '{v.strip()}' with unhydrated budget amount",
+                            )
+                    if kl in ("end_date", "end_date_time"):
+                        if v is None or (isinstance(v, str) and not v.strip()):
+                            _add(
+                                "END_DATE_CLEARED_OR_EXTENDED",
+                                f"Clearing campaign '{kl}' converts bounded flight into indefinite spend",
+                            )
+                        else:
+                            rn = str(obj.get("resource_name", "") or "")
+                            prev_end = str(
+                                ((h_state.get("campaigns") or {}).get(rn, {})).get(
+                                    "end_date", ""
+                                )
+                                or ""
+                            ).strip()
+                            if prev_end and str(v).strip() > prev_end:
+                                _add(
+                                    "END_DATE_CLEARED_OR_EXTENDED",
+                                    f"Extending campaign end_date from '{prev_end}' to '{v}' multiplies total flight spend",
+                                )
+                    if kl == "network_settings" and isinstance(v, dict):
+                        expanded = [
+                            nk
+                            for nk in (
+                                "target_search_network",
+                                "target_content_network",
+                                "target_partner_search_network",
+                            )
+                            if v.get(nk) is True
+                        ]
+                        if expanded:
+                            _add(
+                                "NETWORK_EXPANSION",
+                                f"Enabling inventory expansion ({', '.join(expanded)}) increases spend velocity",
+                            )
+
+                if kl == "update" and isinstance(v, dict) and (
+                    "end_date" in mask_paths or "end_date_time" in mask_paths
+                ):
+                    if not str(v.get("end_date", "") or v.get("end_date_time", "")).strip():
+                        _add(
+                            "END_DATE_CLEARED_OR_EXTENDED",
+                            "update_mask includes end_date/end_date_time with empty target value (indefinite flight)",
+                        )
+
+                _inspect_node(
+                    v,
+                    "CampaignService" if kl == "campaign_operation" else svc_canon,
+                    method_low,
+                    in_update=next_in_update,
+                    depth=depth + 1,
+                )
+        elif isinstance(obj, list):
+            for item in obj:
+                _inspect_node(item, svc_canon, method_low, in_update=in_update, depth=depth + 1)
+
+    for call in rpc_calls or []:
+        if not isinstance(call, dict):
+            continue
+        svc_raw = str(call.get("service", "") or "")
+        m_low = str(call.get("method", "") or "").strip().lower()
+        svc_canon = _resolve_canonical_service(service_name=svc_raw, method_name=m_low)
+        payload = call.get("request_payload")
+
+        # F4: RecommendationService.apply_recommendation without explicit numeric delta
+        if svc_canon == "RecommendationService" and m_low == "apply_recommendation":
+            ops = payload.get("operations") if isinstance(payload, dict) else None
+            ops_list = ops if isinstance(ops, list) else []
+            for op in ops_list:
+                if not isinstance(op, dict):
+                    continue
+                if _payload_has_numeric_financial_field(op):
+                    continue
+                rn = str(op.get("resource_name", "") or "").strip()
+                rec_meta = (h_state.get("recommendations") or {}).get(rn, {})
+                rec_type = str(rec_meta.get("type", "") or "").strip().upper()
+                rec_bud = _coerce_numeric(
+                    rec_meta.get("recommended_budget_amount_micros")
+                )
+                if rec_bud is not None and rec_bud > 0:
+                    hydrated_amounts.append(
+                        (
+                            "RecommendationService.new_budget_amount_micros",
+                            "new_budget_amount_micros",
+                            rec_bud,
+                        )
+                    )
+                    _add(
+                        "OPAQUE_RECOMMENDATION_APPLY",
+                        f"Applying {rec_type or 'budget'} recommendation '{rn}' raises budget to {int(rec_bud)} micros",
+                    )
+                elif rec_type and rec_type not in _FINANCIAL_RECOMMENDATION_TYPES:
+                    # Hydrated and confirmed non-financial recommendation type
+                    continue
+                else:
+                    _add(
+                        "OPAQUE_RECOMMENDATION_APPLY",
+                        f"RecommendationService.apply_recommendation on '{rn or 'unspecified'}' omits numeric spend delta and lacks non-financial hydration",
+                    )
+
+        _inspect_node(payload, svc_canon, m_low)
+
+    return {
+        "flags": flags,
+        "details": details,
+        "hydrated_amounts": hydrated_amounts,
+    }
+
+
+def hydrate_financial_context(
+    customer_id: str,
+    rpc_calls: Optional[List[Dict[str, Any]]] = None,
+    client: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Deterministically hydrates account currency, budgets, campaigns, and
+    recommendations via read-only GAQL before HITL card rendering (HITL-2).
+    """
+    clean_cid = re.sub(r"\D+", "", str(customer_id or ""))
+    if client is None or not clean_cid:
+        return {}
+    state: Dict[str, Any] = {
+        "customer_id": clean_cid,
+        "currency_code": "",
+        "campaigns": {},
+        "budgets": {},
+        "recommendations": {},
+    }
+    try:
+        ga_svc = client.get_service("GoogleAdsService")
+    except Exception:  # pylint: disable=broad-except
+        return {}
+
+    def _run_gaql(query: str) -> List[Any]:
+        rows: List[Any] = []
+        try:
+            stream = ga_svc.search_stream(customer_id=clean_cid, query=query)
+            for batch in stream or []:
+                rows.extend(getattr(batch, "results", None) or [])
+        except Exception:  # pylint: disable=broad-except
+            return []
+        return rows
+
+    # 1. Hydrate account ISO currency_code
+    for row in _run_gaql("SELECT customer.currency_code FROM customer LIMIT 1"):
+        cur = str(getattr(getattr(row, "customer", None), "currency_code", "") or "").strip().upper()
+        if re.fullmatch(r"[A-Z]{3}", cur):
+            state["currency_code"] = cur
+            break
+
+    # Collect referenced resource names from RPC payloads
+    camp_rns: List[str] = []
+    bud_rns: List[str] = []
+    rec_rns: List[str] = []
+
+    def _collect_rns(obj: Any, depth: int = 0) -> None:
+        if depth > 12:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(v, str):
+                    if re.fullmatch(r"customers/\d+/campaigns/\d+", v) and v not in camp_rns:
+                        camp_rns.append(v)
+                    elif re.fullmatch(r"customers/\d+/campaignBudgets/\d+", v) and v not in bud_rns:
+                        bud_rns.append(v)
+                    elif re.fullmatch(r"customers/\d+/recommendations/[\w\-]+", v) and v not in rec_rns:
+                        rec_rns.append(v)
+                else:
+                    _collect_rns(v, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj:
+                _collect_rns(item, depth + 1)
+
+    for call in rpc_calls or []:
+        if isinstance(call, dict):
+            _collect_rns(call.get("request_payload"))
+
+    if camp_rns:
+        quoted = ", ".join(f"'{rn}'" for rn in camp_rns[:50])
+        q_camp = (
+            "SELECT campaign.resource_name, campaign.status, campaign.end_date, "
+            "campaign.campaign_budget, campaign_budget.amount_micros, "
+            "campaign_budget.explicitly_shared, campaign.target_roas.target_roas "
+            f"FROM campaign WHERE campaign.resource_name IN ({quoted})"
+        )
+        for row in _run_gaql(q_camp):
+            c_obj = getattr(row, "campaign", None)
+            b_obj = getattr(row, "campaign_budget", None)
+            rn = str(getattr(c_obj, "resource_name", "") or "")
+            if rn:
+                state["campaigns"][rn] = {
+                    "status": str(getattr(getattr(c_obj, "status", None), "name", getattr(c_obj, "status", ""))),
+                    "end_date": str(getattr(c_obj, "end_date", "") or ""),
+                    "campaign_budget": str(getattr(c_obj, "campaign_budget", "") or ""),
+                    "budget_amount_micros": int(getattr(b_obj, "amount_micros", 0) or 0),
+                    "explicitly_shared": bool(getattr(b_obj, "explicitly_shared", False)),
+                    "target_roas": float(getattr(getattr(c_obj, "target_roas", None), "target_roas", 0.0) or 0.0),
+                }
+
+    if bud_rns:
+        quoted = ", ".join(f"'{rn}'" for rn in bud_rns[:50])
+        q_bud = (
+            "SELECT campaign_budget.resource_name, campaign_budget.amount_micros, "
+            "campaign_budget.explicitly_shared, campaign_budget.reference_count "
+            f"FROM campaign_budget WHERE campaign_budget.resource_name IN ({quoted})"
+        )
+        for row in _run_gaql(q_bud):
+            b_obj = getattr(row, "campaign_budget", None)
+            rn = str(getattr(b_obj, "resource_name", "") or "")
+            if rn:
+                state["budgets"][rn] = {
+                    "amount_micros": int(getattr(b_obj, "amount_micros", 0) or 0),
+                    "explicitly_shared": bool(getattr(b_obj, "explicitly_shared", False)),
+                    "enabled_campaign_count": int(getattr(b_obj, "reference_count", 0) or 0),
+                }
+
+    if rec_rns:
+        quoted = ", ".join(f"'{rn}'" for rn in rec_rns[:50])
+        q_rec = (
+            "SELECT recommendation.resource_name, recommendation.type, "
+            "recommendation.campaign_budget_recommendation.current_budget_amount_micros, "
+            "recommendation.campaign_budget_recommendation.recommended_budget_amount_micros "
+            f"FROM recommendation WHERE recommendation.resource_name IN ({quoted})"
+        )
+        for row in _run_gaql(q_rec):
+            r_obj = getattr(row, "recommendation", None)
+            rn = str(getattr(r_obj, "resource_name", "") or "")
+            cbr = getattr(r_obj, "campaign_budget_recommendation", None)
+            if rn:
+                r_type = getattr(r_obj, "type_", None) or getattr(r_obj, "type", "")
+                state["recommendations"][rn] = {
+                    "type": str(getattr(r_type, "name", r_type) or ""),
+                    "current_budget_amount_micros": int(getattr(cbr, "current_budget_amount_micros", 0) or 0),
+                    "recommended_budget_amount_micros": int(getattr(cbr, "recommended_budget_amount_micros", 0) or 0),
+                }
+
+    return state
+
+
 def classify_mutation(
     operation_summary: str = "",
     before_state: str = "",
     after_state: str = "",
     rpc_calls: Optional[List[Dict[str, Any]]] = None,
     script_path: Optional[str] = None,
+    hydrated_state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Classifies a mutation into Policy Tiers 1–3, elevating wrapper inner ops."""
     detected: List[str] = []
@@ -637,8 +1080,17 @@ def classify_mutation(
         best_tier = 2
         best_cat = "Core Spend & Status Control"
 
+    non_num_risks = detect_non_numeric_financial_risks(
+        rpc_calls=rpc_calls, hydrated_state=hydrated_state
+    )
+    if non_num_risks["flags"]:
+        best_tier = 1
+        best_cat = "Financial & Bidding Impact"
+        matched_any = True
+
     elevated = bool(
-        inner_tiers and wrapper_tiers and min(inner_tiers) < min(wrapper_tiers)
+        (inner_tiers and wrapper_tiers and min(inner_tiers) < min(wrapper_tiers))
+        or bool(non_num_risks["flags"])
     )
     return {
         "tier_number": best_tier,
@@ -649,6 +1101,8 @@ def classify_mutation(
         "elevated_from_inner_op": elevated,
         "unclassified_services": unclassified,
         "is_unclassified": bool(unclassified) or not matched_any,
+        "financial_risk_flags": non_num_risks["flags"],
+        "financial_risk_details": non_num_risks["details"],
     }
 
 
@@ -656,10 +1110,16 @@ def extract_payload_bound_facts(
     rpc_calls: Optional[List[Dict[str, Any]]] = None,
     cli_customer_id: str = "",
     cli_after_state: str = "",
+    currency_code: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Extracts authoritative customer IDs and micro-unit amounts from RPC payloads."""
+    """Extracts authoritative customer IDs, micro-unit amounts, batch totals, and
+    30.4x monthly exposure from RPC payloads.
+    """
     customer_ids: List[str] = []
     micro_amounts: List[Dict[str, Any]] = []
+    cur_clean = str(currency_code or "").strip().upper()
+    if cur_clean and not re.fullmatch(r"[A-Z]{3}", cur_clean):
+        cur_clean = ""
 
     def _walk(obj: Any, depth: int = 0) -> None:
         if depth > 12:
@@ -678,11 +1138,13 @@ def extract_payload_bound_facts(
                 elif kl.endswith("_micros") and v is not None and not isinstance(v, bool):
                     try:
                         raw_int = int(str(v).strip())
-                        dollars = raw_int / 1_000_000.0
+                        amt_units = raw_int / 1_000_000.0
                         micro_amounts.append({
                             "field": kl,
                             "micros": raw_int,
-                            "formatted_currency": f"${dollars:,.2f}",
+                            "formatted_currency": _format_currency_amount(
+                                amt_units, cur_clean
+                            ),
                         })
                     except (TypeError, ValueError):
                         pass
@@ -695,6 +1157,26 @@ def extract_payload_bound_facts(
         if isinstance(call, dict):
             _walk(call.get("request_payload"))
 
+    # Aggregate batch totals per field and overall additive daily spend
+    grouped: Dict[str, List[int]] = {}
+    for item in micro_amounts:
+        grouped.setdefault(item["field"], []).append(int(item["micros"]))
+
+    batch_totals: Dict[str, Dict[str, Any]] = {}
+    aggregate_daily_micros = 0
+    for fld, vals in grouped.items():
+        total_m = sum(vals)
+        total_units = total_m / 1_000_000.0
+        monthly_max = total_units * 30.4
+        batch_totals[fld] = {
+            "count": len(vals),
+            "total_micros": total_m,
+            "formatted_total": _format_currency_amount(total_units, cur_clean),
+            "monthly_exposure_30_4x": _format_currency_amount(monthly_max, cur_clean),
+        }
+        if fld in _ADDITIVE_BATCH_FIELDS:
+            aggregate_daily_micros += total_m
+
     cli_cid_digits = re.sub(r"\D+", "", str(cli_customer_id or ""))
     cid_mismatch = bool(
         cli_cid_digits and customer_ids and cli_cid_digits not in customer_ids
@@ -703,6 +1185,7 @@ def extract_payload_bound_facts(
         float(m.replace(",", ""))
         for m in _DOLLAR_AMT_RE.findall(str(cli_after_state or ""))
     ]
+    cli_monetary_omitted = bool(micro_amounts and not cli_dollars)
     drift_detected = False
     drift_fields: List[Dict[str, Any]] = []
     if cli_dollars and micro_amounts:
@@ -713,29 +1196,55 @@ def extract_payload_bound_facts(
         if _amounts_drift(max(payload_dollars), max(abs_cli)):
             drift_detected = True
         for item, p_dollars in zip(micro_amounts, payload_dollars):
-            # Per field: drift when no CLI-stated amount is within 2x of it.
+            # Per field: drift when no CLI-stated amount is within 5% of it.
             if all(_amounts_drift(p_dollars, c) for c in abs_cli):
                 drift_fields.append({
                     "field": item["field"],
                     "payload_amount": item["formatted_currency"],
-                    "closest_cli_amount": (
-                        f"${min(abs_cli, key=lambda c: abs(c - p_dollars)):,.2f}"
+                    "closest_cli_amount": _format_currency_amount(
+                        min(abs_cli, key=lambda c: abs(c - p_dollars)),
+                        cur_clean,
                     ),
                 })
-        if drift_fields and len(abs_cli) >= len(micro_amounts):
+        # Also detect aggregate batch total drift when multiple ops sum higher than CLI prose.
+        for fld, binfo in batch_totals.items():
+            if binfo["count"] > 1 and fld in _ADDITIVE_BATCH_FIELDS:
+                b_units = abs(int(binfo["total_micros"])) / 1_000_000.0
+                if all(_amounts_drift(b_units, c) for c in abs_cli):
+                    drift_detected = True
+                    drift_fields.append({
+                        "field": f"{fld} (batch_total x{binfo['count']})",
+                        "payload_amount": binfo["formatted_total"],
+                        "closest_cli_amount": _format_currency_amount(
+                            min(abs_cli, key=lambda c: abs(c - b_units)),
+                            cur_clean,
+                        ),
+                    })
+        if drift_fields and (len(abs_cli) >= len(micro_amounts) or len(grouped) > 1):
             drift_detected = True
 
     return {
+        "currency_code": cur_clean or None,
         "payload_customer_ids": customer_ids,
         "micro_amounts": micro_amounts,
+        "batch_totals": batch_totals,
+        "total_operations": len(micro_amounts),
+        "aggregate_daily_micros": aggregate_daily_micros,
+        "aggregate_daily_formatted": _format_currency_amount(
+            aggregate_daily_micros / 1_000_000.0, cur_clean
+        ),
+        "monthly_exposure_30_4x": _format_currency_amount(
+            (aggregate_daily_micros / 1_000_000.0) * 30.4, cur_clean
+        ),
         "customer_id_mismatch": cid_mismatch,
+        "cli_monetary_omitted": cli_monetary_omitted,
         "micro_unit_drift_detected": drift_detected,
         "micro_unit_drift_fields": drift_fields,
     }
 
 
-def _amounts_drift(first: float, second: float, ratio: float = 2.0) -> bool:
-    """Returns True when two dollar amounts differ by >= ratio in either direction."""
+def _amounts_drift(first: float, second: float, ratio: float = 1.05) -> bool:
+    """Returns True when two currency amounts differ by >= ratio (default 5%) in either direction."""
     hi, lo = max(first, second), min(first, second)
     if hi <= 0:
         return False
@@ -1306,6 +1815,246 @@ def read_financial_limits() -> (
     return _SFL_MOD.read_financial_limits()
 
 
+def parse_financial_policy(raw_text: str) -> Dict[str, Any]:
+    """Parses financial policy tables and explicit locks from config/financial_limits."""
+    return _SFL_MOD.parse_financial_policy(raw_text)
+
+
+def read_financial_policy() -> Tuple[Dict[str, Any], Optional[str]]:
+    """Reads highest-precedence financial policy metadata and returns (policy, path)."""
+    return _SFL_MOD.read_financial_policy()
+
+
+def resolve_scoped_limits(
+    base_limits: Dict[str, Union[int, float]],
+    policy: Optional[Dict[str, Any]],
+    customer_id: str = "",
+    currency_code: str = "",
+    config_path: Optional[str] = None,
+) -> Tuple[Dict[str, Union[int, float]], Set[str], Optional[str]]:
+    """Resolves customer/currency-scoped financial limits and checks currency binding."""
+    return _SFL_MOD.resolve_scoped_limits(
+        base_limits,
+        policy,
+        customer_id=customer_id,
+        currency_code=currency_code,
+        config_path=config_path,
+    )
+
+
+def get_financial_spend_ledger_path() -> str:
+    """Returns the canonical path to the rolling 24-hour financial spend ledger."""
+    env_path = os.environ.get("GOOGLE_ADS_FINANCIAL_SPEND_LEDGER", "").strip()
+    if env_path:
+        return os.path.abspath(os.path.expanduser(env_path))
+    audit_paths = get_audit_log_paths()
+    base_dir = os.path.dirname(audit_paths[0]) if audit_paths else os.path.abspath("saved/logs")
+    return os.path.join(base_dir, FINANCIAL_SPEND_LEDGER_FILENAME)
+
+
+def _compute_chain_entry_hash(entry: Dict[str, Any]) -> str:
+    """Computes a canonical SHA-256 hash for a hash-chained JSONL entry."""
+    clean = {k: v for k, v in entry.items() if k != "entry_sha256"}
+    blob = json.dumps(clean, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _read_last_chain_hash(log_path: str) -> str:
+    """Returns the trailing entry_sha256 from a JSONL file, or 'GENESIS'."""
+    if not os.path.isfile(log_path):
+        return "GENESIS"
+    try:
+        with open(log_path, "r", encoding="utf-8") as f:
+            last_line = ""
+            for raw_line in f:
+                if raw_line.strip():
+                    last_line = raw_line.strip()
+        if not last_line:
+            return "GENESIS"
+        rec = json.loads(last_line)
+        if isinstance(rec, dict):
+            existing = str(rec.get("entry_sha256", "") or "").strip()
+            return existing or _compute_chain_entry_hash(rec)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        return "GENESIS"
+    return "GENESIS"
+
+
+def read_rolling_24h_spend(
+    customer_id: str,
+    window_seconds: int = 86400,
+    ledger_path: Optional[str] = None,
+) -> Tuple[int, bool, Optional[str]]:
+    """Sums committed live additive micros for customer_id over window_seconds.
+
+    Verifies SHA-256 hash-chain continuity across entries; returns
+    `(committed_micros, chain_valid, error_message)`.
+    """
+    path = ledger_path or get_financial_spend_ledger_path()
+    if not os.path.isfile(path):
+        return 0, True, None
+    clean_cid = re.sub(r"\D+", "", str(customer_id or ""))
+    cutoff = time.time() - max(1, int(window_seconds))
+    total_micros = 0
+    expected_prev = "GENESIS"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for lineno, raw_line in enumerate(f, 1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if not isinstance(rec, dict):
+                    return 0, False, f"Malformed spend ledger line {lineno}"
+                prev_h = str(rec.get("prev_entry_sha256", "") or "")
+                stored_h = str(rec.get("entry_sha256", "") or "")
+                calc_h = _compute_chain_entry_hash(rec)
+                if prev_h != expected_prev or stored_h != calc_h:
+                    return (
+                        0,
+                        False,
+                        f"Tampered financial spend ledger hash chain at line {lineno} ({path})",
+                    )
+                expected_prev = stored_h
+                rec_cid = re.sub(r"\D+", "", str(rec.get("customer_id", "") or ""))
+                rec_ts = float(rec.get("timestamp", 0.0) or 0.0)
+                if rec_ts >= cutoff and (not clean_cid or rec_cid == clean_cid):
+                    delta = int(rec.get("delta_micros", 0) or 0)
+                    if delta > 0:
+                        total_micros += delta
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        return 0, False, f"Failed to verify financial spend ledger ({path}): {exc}"
+    return total_micros, True, None
+
+
+def record_committed_financial_spend(
+    *,
+    customer_id: str,
+    delta_micros: int,
+    currency_code: str = "",
+    audit_id: str = "",
+    operation_summary: str = "",
+    ledger_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Appends a hash-chained committed spend entry to financial_spend_ledger.jsonl."""
+    if not isinstance(delta_micros, int) or isinstance(delta_micros, bool) or delta_micros <= 0:
+        return None
+    path = ledger_path or get_financial_spend_ledger_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with _receipt_paths_lock([path], create_dirs=True):
+        prev_h = _read_last_chain_hash(path)
+        now_ts = time.time()
+        entry: Dict[str, Any] = {
+            "timestamp": now_ts,
+            "timestamp_iso": datetime.datetime.fromtimestamp(
+                now_ts, tz=datetime.timezone.utc
+            ).isoformat(),
+            "customer_id": re.sub(r"\D+", "", str(customer_id or "")),
+            "currency_code": str(currency_code or "").strip().upper(),
+            "delta_micros": int(delta_micros),
+            "audit_id": str(audit_id or ""),
+            "operation_summary": str(operation_summary or "").strip(),
+            "prev_entry_sha256": prev_h,
+        }
+        entry["entry_sha256"] = _compute_chain_entry_hash(entry)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            if sys.platform != "win32" and hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(f.fileno(), 0o600)
+                except OSError:
+                    pass
+            f.write(json.dumps(entry, default=str) + "\n")
+            f.flush()
+    return entry
+
+
+def _infer_services_from_python_ast(source_text: str) -> Set[str]:
+    """Extracts canonical Google Ads services referenced via AST calls/types."""
+    found: Set[str] = set()
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return found
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn_name = ""
+            if isinstance(node.func, ast.Attribute):
+                fn_name = node.func.attr.lower()
+            elif isinstance(node.func, ast.Name):
+                fn_name = node.func.id.lower()
+            if fn_name == "get_service" and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    canon = _resolve_canonical_service(service_name=arg0.value)
+                    if canon:
+                        found.add(canon)
+            elif fn_name == "get_type" and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    t_low = arg0.value.strip().lower()
+                    if t_low in ("promotionasset", "priceasset", "priceoffering"):
+                        found.add("AssetService")
+                    elif "campaignbudget" in t_low:
+                        found.add("CampaignBudgetService")
+            elif fn_name in _METHOD_TO_SERVICE_LOOKUP:
+                canon = _METHOD_TO_SERVICE_LOOKUP[fn_name]
+                if canon:
+                    found.add(canon)
+        elif isinstance(node, ast.Attribute):
+            attr_low = node.attr.lower()
+            if attr_low in ("money_amount_off", "orders_over_amount", "promotion_asset", "price_asset"):
+                found.add("AssetService")
+    return found
+
+
+def _script_calls_financial_vo_rpc(script_path: Optional[str]) -> bool:
+    """Returns True if script_path calls validate_only-capable Tier 1/financial RPCs."""
+    if not script_path or not os.path.isfile(script_path):
+        return False
+    try:
+        with open(script_path, "r", encoding="utf-8") as sf:
+            src = sf.read()
+    except OSError:
+        return False
+    services = _infer_services_from_python_ast(src)
+    tier1_canon = {
+        "CampaignBudgetService",
+        "BiddingStrategyService",
+        "CampaignService",
+        "AdGroupService",
+        "AdGroupCriterionService",
+        "GoogleAdsService",
+        "BatchJobService",
+        "AssetService",
+        "ConversionUploadService",
+        "ConversionAdjustmentUploadService",
+        "ConversionValueRuleService",
+    }
+    if not (services & tier1_canon):
+        return False
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            m = node.func.attr
+            if (
+                m == "mutate"
+                or m.startswith("mutate_")
+                or m in (
+                    "add_batch_job_operations",
+                    "upload_click_conversions",
+                    "upload_call_conversions",
+                    "upload_conversion_adjustments",
+                )
+            ) and m not in _NON_VALIDATE_ONLY_MUTATION_METHODS:
+                return True
+    return False
+
+
 def _coerce_numeric(val: Any) -> Optional[float]:
     """Converts an int, float, or numeric string to float, or returns None."""
     if isinstance(val, bool) or val is None:
@@ -1398,13 +2147,9 @@ def _resolve_candidate_limit_keys(
         valid_pair = [
             k for k in (inner_key, outer_key) if k in FINANCIAL_LIMIT_SPECS
         ]
-        if len(valid_pair) == 2 and limits is not None:
-            pos_keys = [
-                k for k in valid_pair if float(limits.get(k, 0) or 0) > 0
-            ]
-            if pos_keys:
-                return pos_keys
-            return valid_pair
+        # Strict intersection (HITL-4.1 / F7): return BOTH inner and outer
+        # keys so a locked inner field (= 0) is never bypassed by a positive
+        # GoogleAdsService/BatchJobService cap, and min(inner, outer) wins.
         if valid_pair:
             return valid_pair
 
@@ -1479,7 +2224,17 @@ def _extract_payload_financial_amounts(
                     for lk in cand_keys:
                         out.append((lk, display_field, num_val))
                 elif k_lower.endswith("_micros"):
-                    out.append(("all_micros_transactions", k_lower, num_val))
+                    canon_for_unknown = _resolve_canonical_service(
+                        service_name=service_name, method_name=method_name
+                    )
+                    if (
+                        canon_for_unknown in _GLOBAL_FALLBACK_EXCLUDED_SERVICES
+                        or k_lower in _GLOBAL_FALLBACK_EXCLUDED_FIELDS
+                    ):
+                        explicit_svc = canon_for_unknown or service_name.strip() or "AccountBudgetProposalService"
+                        out.append((f"{explicit_svc}.{k_lower}", k_lower, num_val))
+                    else:
+                        out.append(("all_micros_transactions", k_lower, num_val))
             else:
                 _extract_payload_financial_amounts(
                     v,
@@ -1556,24 +2311,19 @@ def _evaluate_observed_amount(
     observed_val: float,
     limits: Dict[str, Union[int, float]],
     config_path: Optional[str],
+    explicitly_locked_keys: Optional[Set[str]] = None,
+    policy: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Checks an observed amount against its Service.field limit.
+    """Checks an observed amount against its Service.field upper & floor limits.
 
-    - If the configured limit is 0 / 0.0 (and no positive global fallback
+    - If the configured limit is 0 / 0.0 (and no permitted global fallback
       applies), the field is NOT modifiable by default (blocked for any value,
       including 0).
-    - If the user supplies a value > 0, the field is modifiable and the supplied
-      value is enforced as the upper limit.
-
-    Args:
-        limit_key: Canonical `Service.field` limit key.
-        field_name: Observed API field name.
-        observed_val: Observed numeric value from payload, script, or summary.
-        limits: Mapping of canonical `Service.field` keys to upper limits.
-        config_path: Path to the active `financial_limits` file, if any.
-
-    Returns:
-        Violation dictionary if the amount is disallowed, or None if allowed.
+    - High-risk billing/account-budget fields and keys explicitly marked LOCKED
+      or explicitly set to 0 in a sparse limits file are never unlocked by
+      `all_micros_transactions` / `all_currency_unit_transactions`.
+    - Inverse-direction fields (`target_roas`, `target_roas_multiplier`) also
+      enforce floor limits (`min_target_roas`, `min_target_roas_multiplier`).
     """
     fmt, unit = _FINANCIAL_LIMIT_META.get(limit_key, ("int64", "micros"))
     effective_key = limit_key
@@ -1585,7 +2335,22 @@ def _evaluate_observed_amount(
     if math.isnan(limit_val) or math.isinf(limit_val) or limit_val < 0:
         limit_val = 0.0
 
-    if limit_val <= 0:
+    svc_prefix = limit_key.split(".", 1)[0] if "." in limit_key else ""
+    locks = explicitly_locked_keys or set()
+    pol_eff = policy if isinstance(policy, dict) else _SFL_MOD.DEFAULT_FINANCIAL_POLICY
+    is_acct_budget_field = (
+        svc_prefix in _GLOBAL_FALLBACK_EXCLUDED_SERVICES
+        or field_name in _GLOBAL_FALLBACK_EXCLUDED_FIELDS
+    )
+    is_fallback_forbidden = (
+        limit_key in locks
+        or (
+            is_acct_budget_field
+            and not bool(pol_eff.get("allow_account_budget_fallback", False))
+        )
+    )
+
+    if limit_val <= 0 and not is_fallback_forbidden:
         try:
             fb_micros = float(limits.get("all_micros_transactions", 0) or 0)
         except (TypeError, ValueError):
@@ -1653,14 +2418,17 @@ def _evaluate_observed_amount(
         obs_str = str(float(observed_val))
 
     if limit_val <= 0:
+        lock_note = (
+            " (locked against global fallback)" if is_fallback_forbidden else ""
+        )
         msg = (
             "BLOCKED BY FINANCIAL UPPER LIMIT (HITL GUARD): Financial field "
             f"'{effective_key}' (API field '{field_name}' = {obs_str} {unit}) "
-            f"is not modifiable by default because its value in {cfg_display} "
-            f"is {lim_str}. Supply a value > 0 for '{effective_key}' in "
-            f"{cfg_display} to make this field modifiable up to that upper "
-            f"limit [API format: {fmt}, monetary unit: {unit}]. Refusing to "
-            "execute command."
+            f"is not modifiable by default{lock_note} because its value in "
+            f"{cfg_display} is {lim_str}. Supply a value > 0 for "
+            f"'{effective_key}' in {cfg_display} to make this field modifiable "
+            f"up to that upper limit [API format: {fmt}, monetary unit: "
+            f"{unit}]. Refusing to execute command."
         )
         obs_formatted: Union[int, float] = (
             int(round(observed_val)) if fmt == "int64" else float(observed_val)
@@ -1675,6 +2443,39 @@ def _evaluate_observed_amount(
             "config_path": cfg_display,
             "message": msg,
         }
+
+    # F3: Enforce inverse-direction floor limits on target_roas / target_roas_multiplier
+    pol = policy if isinstance(policy, dict) else _SFL_MOD.DEFAULT_FINANCIAL_POLICY
+    if field_name in ("target_roas", "target_roas_multiplier"):
+        floor_key = (
+            "min_target_roas"
+            if field_name == "target_roas"
+            else "min_target_roas_multiplier"
+        )
+        raw_floor = pol.get(floor_key, 0.5)
+        try:
+            floor_val = float(raw_floor)
+        except (TypeError, ValueError):
+            floor_val = 0.5
+        if observed_val <= 0.0 or (floor_val > 0.0 and observed_val < floor_val):
+            msg = (
+                "BLOCKED BY FINANCIAL FLOOR LIMIT (HITL GUARD): Inverse-direction "
+                f"financial field '{effective_key}' (API field '{field_name}' = "
+                f"{obs_str} {unit}) falls below the configured safety floor of "
+                f"{floor_val} ({floor_key}) in {cfg_display}, which would trigger "
+                "aggressively uncapped ad bidding. Refusing to execute command."
+            )
+            return {
+                "limit_key": effective_key,
+                "field_name": field_name,
+                "observed_value": float(observed_val),
+                "floor_limit": floor_val,
+                "upper_limit": lim_out,
+                "monetary_unit": unit,
+                "api_format": fmt,
+                "config_path": cfg_display,
+                "message": msg,
+            }
 
     if observed_val > limit_val:
         msg = (
@@ -1709,21 +2510,14 @@ def check_financial_transaction_limits(
     limits: Optional[Dict[str, Union[int, float]]] = None,
     config_path: Optional[str] = None,
     receipt: Optional[Dict[str, Any]] = None,
+    policy: Optional[Dict[str, Any]] = None,
+    customer_id: Optional[str] = None,
+    currency_code: Optional[str] = None,
+    hydrated_state: Optional[Dict[str, Any]] = None,
+    check_rolling_24h: bool = True,
 ) -> Tuple[bool, Optional[str], List[Dict[str, Any]]]:
-    """Checks financial amounts in RPCs, scripts, and state against limits.
-
-    Args:
-        operation_summary: Summary description of the mutation operation.
-        after_state: Summary of target resource state after mutation.
-        rpc_calls: Optional list of intercepted RPC call dictionaries.
-        script_path: Optional path to the Python mutation script.
-        code_text: Optional inline Python or command text to inspect.
-        limits: Optional preloaded financial limits mapping.
-        config_path: Optional path to the active `financial_limits` file.
-        receipt: Optional dry-run receipt dictionary for fallback metadata.
-
-    Returns:
-        Tuple of `(within_limits, error_message_if_exceeded, violations)`.
+    """Checks financial amounts, batch totals, rolling 24h velocity, floors,
+    currency binding, and non-numeric spend risks against configured limits.
     """
     if isinstance(receipt, dict):
         if not operation_summary:
@@ -1736,11 +2530,58 @@ def check_financial_transaction_limits(
             rpc_calls = receipt.get("dry_run_rpc_calls")
         if not script_path and receipt.get("script_path"):
             script_path = str(receipt.get("script_path"))
+        if not customer_id and receipt.get("customer_id"):
+            customer_id = str(receipt.get("customer_id"))
+        if not currency_code and receipt.get("currency_code"):
+            currency_code = str(receipt.get("currency_code"))
+        if hydrated_state is None and isinstance(receipt.get("hydrated_state"), dict):
+            hydrated_state = receipt.get("hydrated_state")
 
+    loaded_from_disk = limits is None
     if limits is None:
         limits, config_path = read_financial_limits()
+    if policy is None:
+        if loaded_from_disk:
+            policy, _ = read_financial_policy()
+        else:
+            policy = _SFL_MOD.parse_financial_policy("")
 
-    observations: List[Tuple[str, str, float]] = []
+    h_state = hydrated_state if isinstance(hydrated_state, dict) else {}
+    effective_cid = str(customer_id or h_state.get("customer_id") or "").strip()
+    if not effective_cid and rpc_calls:
+        facts_cid = extract_payload_bound_facts(rpc_calls=rpc_calls)
+        p_cids = facts_cid.get("payload_customer_ids") or []
+        if p_cids:
+            effective_cid = str(p_cids[0])
+    effective_cur = str(
+        currency_code or h_state.get("currency_code") or ""
+    ).strip().upper()
+
+    # F5: Resolve customer/currency-scoped limits and block currency mismatch / unscoped arbitrage
+    eff_limits, explicitly_locked_keys, cur_err = resolve_scoped_limits(
+        limits,
+        policy,
+        customer_id=effective_cid,
+        currency_code=effective_cur,
+        config_path=config_path,
+    )
+    if cur_err:
+        return (
+            False,
+            cur_err,
+            [
+                {
+                    "limit_key": "currency_scope",
+                    "field_name": "currency_code",
+                    "observed_value": effective_cur,
+                    "customer_id": effective_cid,
+                    "config_path": config_path or "config/financial_limits",
+                    "message": cur_err,
+                }
+            ],
+        )
+
+    rpc_observations: List[Tuple[str, str, float]] = []
 
     # 1. Inspect intercepted RPC call request payloads
     for call in rpc_calls or []:
@@ -1750,11 +2591,19 @@ def check_financial_transaction_limits(
             call.get("request_payload"),
             service_name=str(call.get("service", "")),
             method_name=str(call.get("method", "")),
-            out=observations,
-            limits=limits,
+            out=rpc_observations,
+            limits=eff_limits,
         )
 
-    # 2. Inspect Python mutation script source code and/or command text
+    # 1b. Inspect non-numeric financial risks & inject hydrated spend amounts (F3, F4, F9)
+    non_num_risks = detect_non_numeric_financial_risks(
+        rpc_calls=rpc_calls, hydrated_state=h_state
+    )
+    for h_obs in non_num_risks.get("hydrated_amounts") or []:
+        rpc_observations.append(h_obs)
+
+    # 2. Inspect Python mutation script source code and/or command text (F6 AST attribution)
+    static_observations: List[Tuple[str, str, float]] = []
     combined_code_parts: List[str] = []
     if code_text:
         combined_code_parts.append(code_text)
@@ -1769,6 +2618,7 @@ def check_financial_transaction_limits(
         uncommented = "\n".join(
             line.split("#", 1)[0] for line in raw_code.splitlines()
         )
+        ast_services = _infer_services_from_python_ast(uncommented)
         ctx_for_code = f"{operation_summary}\n{uncommented}"
         for match in _CODE_FINANCIAL_ASSIGN_RE.finditer(uncommented):
             fld = match.group(1).strip().lower()
@@ -1777,26 +2627,25 @@ def check_financial_transaction_limits(
                 num_val = float(raw_num)
             except ValueError:
                 continue
-            cand_keys = _resolve_candidate_limit_keys(
-                fld,
-                context_text=ctx_for_code,
-                limits=limits,
-            )
-            if (
-                fld == "amount_micros"
-                and (
-                    "money_amount_off" in uncommented
-                    or "orders_over_amount" in uncommented
-                    or "PriceOffering" in uncommented
-                    or "PromotionAsset" in uncommented
-                    or "PriceAsset" in uncommented
-                    or "AssetService" in uncommented
+            cand_keys: List[str] = []
+            if ast_services:
+                for svc_c in sorted(ast_services):
+                    ck = f"{svc_c}.{fld}"
+                    if ck in FINANCIAL_LIMIT_SPECS and ck not in cand_keys:
+                        cand_keys.append(ck)
+            if not cand_keys:
+                cand_keys = _resolve_candidate_limit_keys(
+                    fld,
+                    context_text=ctx_for_code,
+                    limits=eff_limits,
                 )
-                and "RecommendationService" not in uncommented
-            ):
-                cand_keys = ["AssetService.amount_micros"]
             for lk in cand_keys:
-                observations.append((lk, fld, num_val))
+                static_observations.append((lk, fld, num_val))
+
+    observations: List[Tuple[str, str, float]] = [
+        *rpc_observations,
+        *static_observations,
+    ]
 
     # 3. Inspect operation_summary and after_state text if no structured
     # RPC/script observations were found.
@@ -1810,7 +2659,7 @@ def check_financial_transaction_limits(
             except ValueError:
                 continue
             for lk in _resolve_candidate_limit_keys(
-                fld, context_text=summary_text, limits=limits
+                fld, context_text=summary_text, limits=eff_limits
             ):
                 observations.append((lk, fld, num_val))
 
@@ -1824,7 +2673,22 @@ def check_financial_transaction_limits(
                 continue
 
     violations: List[Dict[str, Any]] = []
-    seen_violation_keys: set[Tuple[str, str, Any]] = set()
+    seen_violation_keys: Set[Tuple[str, str, Any]] = set()
+    additive_batches: Dict[Tuple[str, str], List[float]] = {}
+
+    # Compute batch sums from authoritative RPC/hydrated observations when
+    # present (avoiding double-counting an RPC payload alongside the script
+    # source that built it); fall back to static/summary observations otherwise.
+    batch_source = rpc_observations if rpc_observations else observations
+    for lkey, fld_name, obs_val in batch_source:
+        if (
+            fld_name in _ADDITIVE_BATCH_FIELDS
+            and not math.isnan(obs_val)
+            and not math.isinf(obs_val)
+            and obs_val >= 0.0
+        ):
+            additive_batches.setdefault((lkey, fld_name), []).append(obs_val)
+
     for lkey, fld_name, obs_val in observations:
         dedup_val: Any = "NAN" if math.isnan(obs_val) else obs_val
         dedup_token = (lkey, fld_name, dedup_val)
@@ -1832,10 +2696,215 @@ def check_financial_transaction_limits(
             continue
         seen_violation_keys.add(dedup_token)
         violation = _evaluate_observed_amount(
-            lkey, fld_name, obs_val, limits, config_path
+            lkey,
+            fld_name,
+            obs_val,
+            eff_limits,
+            config_path,
+            explicitly_locked_keys=explicitly_locked_keys,
+            policy=policy,
         )
         if violation is not None:
             violations.append(violation)
+
+    # F1: Aggregate batch total enforcement across multi-operation additive RPCs
+    cfg_display = config_path or "config/financial_limits"
+    max_batch_micros = int(policy.get("max_batch_total_micros", 0) or 0)
+    max_batch_curr = float(policy.get("max_batch_total_currency_units", 0.0) or 0.0)
+    for (lkey, fld_name), vals in additive_batches.items():
+        if len(vals) <= 1:
+            continue
+        fmt, unit = _FINANCIAL_LIMIT_META.get(lkey, ("int64", "micros"))
+        batch_total = sum(vals)
+        raw_single = float(eff_limits.get(lkey, 0) or 0)
+        if raw_single <= 0 and lkey not in explicitly_locked_keys:
+            if unit == "micros":
+                raw_single = float(eff_limits.get("all_micros_transactions", 0) or 0)
+            elif unit == "currency_units":
+                raw_single = float(
+                    eff_limits.get("all_currency_unit_transactions", 0.0) or 0.0
+                )
+        if unit == "micros" and max_batch_micros > 0:
+            batch_cap = float(max_batch_micros)
+        elif unit == "currency_units" and max_batch_curr > 0.0:
+            batch_cap = max_batch_curr
+        else:
+            batch_cap = raw_single
+        if batch_cap > 0.0 and batch_total > batch_cap:
+            tot_out: Union[int, float] = (
+                int(round(batch_total)) if fmt == "int64" else float(batch_total)
+            )
+            cap_out: Union[int, float] = (
+                int(round(batch_cap)) if fmt == "int64" else float(batch_cap)
+            )
+            msg = (
+                "BLOCKED BY FINANCIAL BATCH UPPER LIMIT (HITL GUARD): "
+                f"{len(vals)} operations on '{lkey}' (API field '{fld_name}') "
+                f"sum to {tot_out} {unit}, exceeding the batch cap of {cap_out} "
+                f"{unit} in {cfg_display}. Set [policy] max_batch_total_micros "
+                "explicitly to authorize larger multi-operation spend batches."
+            )
+            violations.append({
+                "limit_key": lkey,
+                "field_name": fld_name,
+                "operation_count": len(vals),
+                "observed_value": tot_out,
+                "upper_limit": cap_out,
+                "monetary_unit": unit,
+                "api_format": fmt,
+                "config_path": cfg_display,
+                "message": msg,
+            })
+
+    # F3, F4, F9: Non-numeric financial policy enforcement
+    risk_flags = non_num_risks.get("flags") or []
+    risk_details = non_num_risks.get("details") or []
+    has_hydrated_amounts = bool(non_num_risks.get("hydrated_amounts"))
+    policy_blocks: List[Tuple[str, str]] = []
+    if "INFINITE_ACCOUNT_BUDGET" in risk_flags and not policy.get(
+        "allow_infinite_account_budgets", False
+    ):
+        policy_blocks.append((
+            "INFINITE_ACCOUNT_BUDGET",
+            "BLOCKED BY FINANCIAL POLICY (HITL GUARD): Unlimited (INFINITE) "
+            "account budget spending limit is prohibited by default. Set "
+            "[policy] allow_infinite_account_budgets = true in "
+            f"{cfg_display} to opt in.",
+        ))
+    if "UNCAPPED_BIDDING" in risk_flags and not policy.get(
+        "allow_uncapped_bidding", False
+    ):
+        policy_blocks.append((
+            "UNCAPPED_BIDDING",
+            "BLOCKED BY FINANCIAL POLICY (HITL GUARD): Uncapped Smart Bidding "
+            "(MaximizeConversions/MaximizeConversionValue/TargetSpend without "
+            "explicit target_cpa_micros, target_roas, or ceiling) is prohibited "
+            "by default. Supply an explicit cap or set [policy] "
+            f"allow_uncapped_bidding = true in {cfg_display}.",
+        ))
+    if (
+        "OPAQUE_RECOMMENDATION_APPLY" in risk_flags
+        and not has_hydrated_amounts
+        and not policy.get("allow_budget_recommendations", False)
+    ):
+        policy_blocks.append((
+            "OPAQUE_RECOMMENDATION_APPLY",
+            "BLOCKED BY FINANCIAL POLICY (HITL GUARD): RecommendationService."
+            "apply_recommendation without explicit numeric budget/bid parameters "
+            "or hydrated non-financial recommendation details is prohibited by "
+            "default. Hydrate recommendation details or set [policy] "
+            f"allow_budget_recommendations = true in {cfg_display}.",
+        ))
+    if (
+        (
+            "DORMANT_CAMPAIGN_ACTIVATION" in risk_flags
+            or "SHARED_BUDGET_RELINK" in risk_flags
+        )
+        and not has_hydrated_amounts
+        and not policy.get("allow_unhydrated_spend_activation", False)
+    ):
+        flag_lbl = ", ".join(
+            f
+            for f in ("DORMANT_CAMPAIGN_ACTIVATION", "SHARED_BUDGET_RELINK")
+            if f in risk_flags
+        )
+        policy_blocks.append((
+            flag_lbl,
+            "BLOCKED BY FINANCIAL POLICY (HITL GUARD): Zero-numeric spend "
+            f"activation ({flag_lbl}) requires live budget hydration via GAQL "
+            "within configured CampaignBudgetService.amount_micros limits, or "
+            "[policy] allow_unhydrated_spend_activation = true in "
+            f"{cfg_display}.",
+        ))
+    if (
+        ("END_DATE_CLEARED_OR_EXTENDED" in risk_flags or "NETWORK_EXPANSION" in risk_flags)
+        and not policy.get("allow_spend_multipliers", False)
+    ):
+        flag_lbl = ", ".join(
+            f
+            for f in ("END_DATE_CLEARED_OR_EXTENDED", "NETWORK_EXPANSION")
+            if f in risk_flags
+        )
+        policy_blocks.append((
+            flag_lbl,
+            "BLOCKED BY FINANCIAL POLICY (HITL GUARD): Non-monetary spend "
+            f"multiplier ({flag_lbl}: {'; '.join(risk_details)}) is blocked by "
+            "default. Set [policy] allow_spend_multipliers = true in "
+            f"{cfg_display} to opt in.",
+        ))
+    for p_flag, p_msg in policy_blocks:
+        violations.append({
+            "limit_key": f"policy.{p_flag}",
+            "field_name": p_flag,
+            "observed_value": p_flag,
+            "config_path": cfg_display,
+            "message": p_msg,
+        })
+
+    # F2: Rolling 24-hour cumulative spend velocity check against hash-chained ledger
+    if check_rolling_24h and additive_batches:
+        # Compute total proposed additive micros across distinct operations
+        # (use max across dual keys for the same field to avoid double-counting
+        # GoogleAdsService + inner CampaignBudgetService on one operation).
+        by_field_micros: Dict[str, int] = {}
+        effective_budget_cap = 0
+        for (lkey, fld_name), vals in additive_batches.items():
+            fmt, unit = _FINANCIAL_LIMIT_META.get(lkey, ("int64", "micros"))
+            if unit != "micros":
+                continue
+            fld_sum = int(round(sum(vals)))
+            if fld_sum > by_field_micros.get(fld_name, 0):
+                by_field_micros[fld_name] = fld_sum
+            cand_cap = int(round(float(eff_limits.get(lkey, 0) or 0)))
+            if cand_cap <= 0 and lkey not in explicitly_locked_keys:
+                cand_cap = int(round(float(eff_limits.get("all_micros_transactions", 0) or 0)))
+            if cand_cap > 0 and (effective_budget_cap == 0 or cand_cap < effective_budget_cap):
+                effective_budget_cap = cand_cap
+        proposed_micros = sum(by_field_micros.values())
+        if proposed_micros > 0:
+            committed_24h, chain_ok, chain_err = read_rolling_24h_spend(
+                effective_cid
+            )
+            if not chain_ok:
+                tamper_msg = (
+                    "BLOCKED BY FINANCIAL VELOCITY LEDGER INTEGRITY (HITL GUARD): "
+                    f"{chain_err}. Refusing to execute financial mutation."
+                )
+                violations.append({
+                    "limit_key": "policy.financial_spend_ledger",
+                    "field_name": "rolling_24h_micros",
+                    "observed_value": proposed_micros,
+                    "config_path": cfg_display,
+                    "message": tamper_msg,
+                })
+            else:
+                explicit_24h_cap = int(policy.get("max_rolling_24h_micros", 0) or 0)
+                cap_24h = (
+                    explicit_24h_cap
+                    if explicit_24h_cap > 0
+                    else (effective_budget_cap if committed_24h > 0 else 0)
+                )
+                if cap_24h > 0 and (committed_24h + proposed_micros) > cap_24h:
+                    vel_msg = (
+                        "BLOCKED BY FINANCIAL VELOCITY LIMIT (HITL GUARD): "
+                        f"Rolling 24-hour committed spend ({committed_24h} micros) "
+                        f"+ proposed spend ({proposed_micros} micros) = "
+                        f"{committed_24h + proposed_micros} micros exceeds the "
+                        f"24-hour velocity cap of {cap_24h} micros for customer "
+                        f"'{effective_cid or 'default'}' in {cfg_display}. "
+                        "Set [policy] max_rolling_24h_micros to raise the rolling cap."
+                    )
+                    violations.append({
+                        "limit_key": "policy.max_rolling_24h_micros",
+                        "field_name": "rolling_24h_micros",
+                        "committed_24h_micros": committed_24h,
+                        "observed_value": committed_24h + proposed_micros,
+                        "upper_limit": cap_24h,
+                        "monetary_unit": "micros",
+                        "api_format": "int64",
+                        "config_path": cfg_display,
+                        "message": vel_msg,
+                    })
 
     if violations:
         combined_msg = " | ".join(v["message"] for v in violations)
@@ -2520,11 +3589,19 @@ def _wrap_service_for_audit(
                     captured_calls.append(call_record)
                     raise PermissionError(err_msg)
 
-                # Pre-RPC Financial Upper Limit Guard: block any financial
-                # transaction exceeding a configured upper limit (> 0) in
-                # config/financial_limits before calling the API.
+                # Pre-RPC Financial Upper Limit Guard: check cumulative script RPCs
+                # (prior successful calls + current call) so loop-based batch fan-out
+                # inside a single script cannot bypass aggregate batch caps (F1/HITL-4.2).
+                prior_ok_calls = [
+                    c
+                    for c in captured_calls
+                    if isinstance(c, dict)
+                    and str(c.get("status", "")) in ("SUCCESS", "DISPATCHED")
+                ]
                 within_fin_limits, fin_limit_err, fin_violations = (
-                    check_financial_transaction_limits(rpc_calls=[call_record])
+                    check_financial_transaction_limits(
+                        rpc_calls=[*prior_ok_calls, call_record]
+                    )
                 )
                 if not within_fin_limits and fin_limit_err:
                     call_record.update({
@@ -2913,8 +3990,14 @@ class FinancialGuardrailInterceptor(_GRPC_UNARY_BASE):
                 "--dry-run without validate_only=True.",
             )
 
+        prior_ok_l4 = [
+            c
+            for c in self.captured_calls
+            if isinstance(c, dict)
+            and str(c.get("status", "")) in ("SUCCESS", "DISPATCHED")
+        ]
         ok_fin, fin_err, _ = check_financial_transaction_limits(
-            rpc_calls=[call_rec]
+            rpc_calls=[*prior_ok_l4, call_rec]
         )
         if not ok_fin and fin_err:
             _block("BLOCKED_FINANCIAL_LIMIT_EXCEEDED", f"LAYER 4 gRPC: {fin_err}")
@@ -3737,36 +4820,29 @@ def append_mutation_audit_log(
     for section in ("approval", "request", "response"):
         audit_record[section] = _mask_emails_in_obj(audit_record[section])
 
-    serialized_line = json.dumps(audit_record, default=str) + "\n"
     for log_path in get_audit_log_paths():
         try:
             os.makedirs(os.path.dirname(log_path), exist_ok=True)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(log_path, flags, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                if sys.platform != "win32":
-                    import fcntl
-
-                    try:
-                        if hasattr(os, "fchmod"):
-                            os.fchmod(f.fileno(), 0o600)
-                        else:
-                            os.chmod(log_path, 0o600)
-                    except OSError:
-                        pass
-                    try:
-                        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                    except OSError:
-                        pass
-                try:
-                    f.write(serialized_line)
-                    f.flush()
-                finally:
+            with _receipt_paths_lock([log_path], create_dirs=True):
+                chained_rec = dict(audit_record)
+                chained_rec["prev_entry_sha256"] = _read_last_chain_hash(log_path)
+                chained_rec["entry_sha256"] = _compute_chain_entry_hash(chained_rec)
+                audit_record["prev_entry_sha256"] = chained_rec["prev_entry_sha256"]
+                audit_record["entry_sha256"] = chained_rec["entry_sha256"]
+                serialized_line = json.dumps(chained_rec, default=str) + "\n"
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(log_path, flags, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
                     if sys.platform != "win32":
                         try:
-                            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                            if hasattr(os, "fchmod"):
+                                os.fchmod(f.fileno(), 0o600)
+                            else:
+                                os.chmod(log_path, 0o600)
                         except OSError:
                             pass
+                    f.write(serialized_line)
+                    f.flush()
         except OSError:
             continue
 
@@ -3943,6 +5019,8 @@ def write_dry_run_receipt(
     script_args: Optional[List[str]] = None,
     record_only: bool = False,
     create_params_sha256: Optional[str] = None,
+    currency_code: Optional[str] = None,
+    hydrated_state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Writes a signed dry-run receipt to saved/data/last_dry_run.json."""
     resolved_script = os.path.abspath(script_path) if script_path else ""
@@ -3978,6 +5056,11 @@ def write_dry_run_receipt(
         request_sha256_list.append(c_sha)
         normalized_calls.append(c_copy)
 
+    h_state = hydrated_state if isinstance(hydrated_state, dict) else {}
+    effective_cur = str(
+        currency_code or h_state.get("currency_code") or ""
+    ).strip().upper()
+
     # Enforce prohibition of deletion/remove mutations (only create and update
     # are allowed).
     allowed_non_delete, delete_err, _ = check_prohibited_deletion_mutation(
@@ -3996,6 +5079,9 @@ def write_dry_run_receipt(
         after_state=after_state,
         rpc_calls=normalized_calls,
         script_path=resolved_script if resolved_script else None,
+        customer_id=customer_id,
+        currency_code=effective_cur or None,
+        hydrated_state=h_state or None,
     )
     if not within_fin_limits and fin_limit_err:
         _remove_stale_receipts()
@@ -4007,11 +5093,13 @@ def write_dry_run_receipt(
         after_state=after_state,
         rpc_calls=normalized_calls,
         script_path=resolved_script if resolved_script else None,
+        hydrated_state=h_state or None,
     )
     payload_facts = extract_payload_bound_facts(
         rpc_calls=normalized_calls,
         cli_customer_id=customer_id,
         cli_after_state=after_state,
+        currency_code=effective_cur or None,
     )
     if payload_facts.get("customer_id_mismatch"):
         _remove_stale_receipts()
@@ -4030,6 +5118,7 @@ def write_dry_run_receipt(
 
     is_financial = (
         classification["tier_number"] == 1
+        or bool(classification.get("financial_risk_flags"))
         or is_financial_mutation(
             operation_summary=operation_summary,
             before_state=before_state,
@@ -4071,6 +5160,7 @@ def write_dry_run_receipt(
         "request_sent_at_iso": request_sent_at_iso or now_iso,
         "response_received_at_iso": response_received_at_iso or now_iso,
         "customer_id": str(customer_id).strip(),
+        "currency_code": effective_cur or None,
         "operation_summary": operation_summary.strip(),
         "is_financial_transaction": is_financial,
         "tier_number": classification["tier_number"],
@@ -4081,6 +5171,8 @@ def write_dry_run_receipt(
         "elevated_from_inner_op": classification["elevated_from_inner_op"],
         "unclassified_services": classification.get("unclassified_services", []),
         "is_unclassified": bool(classification.get("is_unclassified")),
+        "financial_risk_flags": classification.get("financial_risk_flags", []),
+        "financial_risk_details": classification.get("financial_risk_details", []),
         "payload_bound_facts": payload_facts,
         "ato_escalation": ato_details,
         "before_state": before_state.strip(),
@@ -4093,9 +5185,12 @@ def write_dry_run_receipt(
         "record_only": bool(record_only),
         "create_params_sha256": clean_create_sha or None,
         "request_sha256": request_sha256,
+        "challenge_code": request_sha256[:6].upper(),
         "request_sha256_list": request_sha256_list,
         "dry_run_output": dry_run_output.strip(),
     }
+    if h_state:
+        receipt["hydrated_state"] = h_state
     if normalized_calls:
         receipt["dry_run_rpc_calls"] = normalized_calls
     # The returned in-memory receipt keeps full values for the on-screen card;
@@ -5085,7 +6180,41 @@ def format_verification_card(receipt: Dict[str, Any]) -> str:
                 for d in drift_fields
                 if isinstance(d, dict)
             ) + "]"
+        if payload_facts.get("cli_monetary_omitted"):
+            drift_warn += " [WARNING: CLI PROSE OMITTED MONETARY AMOUNTS PRESENT IN PAYLOAD]"
         payload_block = f"Payload-Bound : {' | '.join(parts)}{drift_warn}\n"
+
+    batch_totals = payload_facts.get("batch_totals") or {}
+    agg_daily_micros = int(payload_facts.get("aggregate_daily_micros", 0) or 0)
+    batch_lines: List[str] = []
+    for b_fld, b_info in batch_totals.items():
+        if isinstance(b_info, dict) and int(b_info.get("count", 0) or 0) > 1:
+            batch_lines.append(
+                f"{b_fld}: {b_info['count']} ops = {b_info['formatted_total']} "
+                f"({b_info['total_micros']} micros)"
+            )
+    if batch_lines or agg_daily_micros > 0:
+        cur_lbl = payload_facts.get("currency_code") or receipt.get("currency_code") or ""
+        cur_part = f"Currency: {cur_lbl} | " if cur_lbl else ""
+        agg_part = (
+            f"Aggregate Batch Spend: {payload_facts.get('aggregate_daily_formatted')} "
+            f"({agg_daily_micros} micros) | 30.4x Max Monthly Exposure: "
+            f"{payload_facts.get('monthly_exposure_30_4x')}"
+            if agg_daily_micros > 0
+            else ""
+        )
+        detail_part = f" [{'; '.join(batch_lines)}]" if batch_lines else ""
+        payload_block += f"Batch Exposure: {cur_part}{agg_part}{detail_part}\n"
+
+    risk_flags = receipt.get("financial_risk_flags") or []
+    risk_details = receipt.get("financial_risk_details") or []
+    risk_block = ""
+    if risk_flags:
+        risk_block = (
+            f"FINANCIAL RISK ALERT: {', '.join(str(f) for f in risk_flags)}"
+            + (f" — {'; '.join(str(d) for d in risk_details)}" if risk_details else "")
+            + "\n"
+        )
 
     ato_block = ""
     if ato_details.get("is_ato_risk"):
@@ -5110,6 +6239,13 @@ def format_verification_card(receipt: Dict[str, Any]) -> str:
             "Financial Txn : YES (explicit monetary/spend/billing impact "
             f"disclosure verified{cap_note})\n"
         )
+    challenge_line = ""
+    req_sha_str = str(receipt.get("request_sha256", "") or "")
+    challenge_code = str(
+        receipt.get("challenge_code") or (req_sha_str[:6].upper() if req_sha_str else "")
+    )
+    if challenge_code and tier_num in (1, 3):
+        challenge_line = f"Challenge Code: {challenge_code} (Tier {tier_num} receipt confirmation token)\n"
     ts_iso = receipt.get("timestamp_iso", "")
     sep = "=" * 70
     return (
@@ -5122,12 +6258,14 @@ def format_verification_card(receipt: Dict[str, Any]) -> str:
         f"Customer ID   : {receipt.get('customer_id', 'Unknown')}\n"
         f"Operation     : {receipt.get('operation_summary', 'Unknown')}\n"
         f"{payload_block}"
+        f"{risk_block}"
         f"{ato_block}"
         f"{financial_line}"
         f"{spend_delta_line}"
         f"Mutates Config: {mutates_cfg_line}\n"
         f"Dry-Run Status: PASSED (validate_only=True verified at {ts_iso})\n"
         f"Request SHA256: {receipt.get('request_sha256', 'N/A')}\n"
+        f"{challenge_line}"
         f"Before State  : {receipt.get('before_state', 'N/A')}\n"
         f"After State   : {receipt.get('after_state', 'N/A')}\n"
         f"Reversibility : {rev_badge}\n"
@@ -5139,6 +6277,67 @@ def format_verification_card(receipt: Dict[str, Any]) -> str:
         "before running with --execute (or run --reject on denial).\n"
         f"{sep}"
     )
+
+
+def build_pause_plan_from_audit(
+    audit_id: str, audit_log_path: Optional[str] = None
+) -> Dict[str, Any]:
+    """Builds a deterministic PAUSED rollback plan from a prior audit record (HITL-4.4)."""
+    target_id = str(audit_id or "").strip()
+    if not target_id:
+        return {"status": "NOT_FOUND", "error": "audit_id is required."}
+    paths = [audit_log_path] if audit_log_path else get_audit_log_paths()
+    found_rec: Optional[Dict[str, Any]] = None
+    for lp in paths:
+        if not lp or not os.path.isfile(lp):
+            continue
+        try:
+            with open(lp, "r", encoding="utf-8") as f:
+                for raw_line in f:
+                    if not raw_line.strip():
+                        continue
+                    rec = json.loads(raw_line)
+                    if isinstance(rec, dict) and str(rec.get("audit_id", "")) == target_id:
+                        found_rec = rec
+                        break
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if found_rec is not None:
+            break
+    if found_rec is None:
+        return {"status": "NOT_FOUND", "audit_id": target_id, "error": f"Audit record '{target_id}' not found."}
+
+    campaign_rns: List[str] = []
+
+    def _find_campaigns(obj: Any, depth: int = 0) -> None:
+        if depth > 12:
+            return
+        if isinstance(obj, str):
+            for m in re.findall(r"customers/\d+/campaigns/\d+", obj):
+                if m not in campaign_rns:
+                    campaign_rns.append(m)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                _find_campaigns(v, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj:
+                _find_campaigns(item, depth + 1)
+
+    _find_campaigns(found_rec.get("request"))
+    _find_campaigns(found_rec.get("response"))
+    return {
+        "status": "READY",
+        "audit_id": target_id,
+        "customer_id": str(found_rec.get("customer_id", "")),
+        "campaign_resource_names": campaign_rns,
+        "pause_operations": [
+            {
+                "update": {"resource_name": rn, "status": "PAUSED"},
+                "update_mask": "status",
+            }
+            for rn in campaign_rns
+        ],
+    }
 
 
 def main() -> None:
@@ -5194,10 +6393,31 @@ def main() -> None:
             "HUMAN_REJECTED record to mutation_audit.jsonl."
         ),
     )
+    mode_group.add_argument(
+        "--pause-from-audit",
+        default="",
+        help=(
+            "Emergency kill-switch (HITL-4.4): emit a PAUSED rollback plan for "
+            "all campaigns referenced in the specified audit_id."
+        ),
+    )
     parser.add_argument(
         "--rejection-reason",
         default="Operator rejected mutation at HITL confirmation prompt.",
         help="Reason recorded when invoking --reject.",
+    )
+    parser.add_argument(
+        "--currency-code",
+        default="",
+        help="Optional 3-letter ISO-4217 account currency code (e.g., USD, GBP).",
+    )
+    parser.add_argument(
+        "--confirm-code",
+        default="",
+        help=(
+            "Optional 6-character hex challenge code from the verification card "
+            "(required for Tier 1/3 when [policy] require_typed_challenge = true)."
+        ),
     )
     parser.add_argument(
         "--customer-id",
@@ -5263,6 +6483,13 @@ def main() -> None:
     )
 
     args, unknown_args = parser.parse_known_args()
+
+    if args.pause_from_audit:
+        plan = build_pause_plan_from_audit(args.pause_from_audit)
+        print(json.dumps(plan, indent=2))
+        if plan.get("status") != "READY":
+            sys.exit(1)
+        return
 
     if args.reject:
         rej_res = reject_dry_run_receipt(
@@ -5360,6 +6587,17 @@ def main() -> None:
                 rpc_calls=[],
             )
             print(pre_del_err, file=sys.stderr)
+            sys.exit(2)
+
+        if args.record_only and _script_calls_financial_vo_rpc(script_path):
+            rec_err = (
+                "BLOCKED BY HITL MUTATION GUARD: --record-only is prohibited "
+                "for financial or Tier 1 mutation scripts that invoke "
+                "validate_only-capable Google Ads API RPCs. Run --dry-run "
+                "without --record-only so Layer 4 captures the actual RPC payload."
+            )
+            _remove_stale_receipts()
+            print(rec_err, file=sys.stderr)
             sys.exit(2)
 
         if not args.record_only:
@@ -5509,6 +6747,7 @@ def main() -> None:
                 rpc_calls=captured_calls,
                 script_args=list(extra_args),
                 record_only=bool(args.record_only),
+                currency_code=args.currency_code or None,
             )
         except ValueError as exc:
             exc_text = str(exc)
@@ -5518,7 +6757,7 @@ def main() -> None:
                 err_msg = f"BLOCKED: {exc_text}"
             if "BLOCKED BY DELETION PROHIBITION" in exc_text:
                 audit_status = "BLOCKED_PROHIBITED_DELETION"
-            elif "BLOCKED BY FINANCIAL UPPER LIMIT" in exc_text:
+            elif "BLOCKED BY FINANCIAL" in exc_text:
                 audit_status = "BLOCKED_FINANCIAL_LIMIT_EXCEEDED"
             elif "BLOCKED BY CUSTOMER ID MISMATCH" in exc_text:
                 audit_status = "BLOCKED_CUSTOMER_ID_MISMATCH"
@@ -5745,6 +6984,26 @@ def main() -> None:
         )
         print(tier1_err, file=sys.stderr)
         sys.exit(2)
+
+    # Enforce optional receipt-bound typed challenge confirmation (HITL-3.4)
+    active_policy, _ = read_financial_policy()
+    if active_policy.get("require_typed_challenge", False) and int(
+        receipt_cls.get("tier_number", 3)
+    ) in (1, 3):
+        expected_code = str(
+            receipt.get("challenge_code")
+            or str(receipt.get("request_sha256", ""))[:6]
+        ).strip().upper()
+        supplied_code = str(args.confirm_code or "").strip().upper()
+        if not expected_code or supplied_code != expected_code:
+            ch_err = (
+                "BLOCKED BY HITL CHALLENGE CODE: Tier "
+                f"{int(receipt_cls.get('tier_number', 3))} mutation requires "
+                f"--confirm-code {expected_code} (matching receipt "
+                "request_sha256) because [policy] require_typed_challenge = true."
+            )
+            print(ch_err, file=sys.stderr)
+            sys.exit(2)
 
     recorded_script_args = receipt.get("script_args")
     if isinstance(recorded_script_args, list):
@@ -6155,6 +7414,20 @@ def main() -> None:
         response_received_at_iso=audit_entry["response"]["received_at_iso"],
         audit_id=audit_entry["audit_id"],
     )
+    # Record committed additive micros into the rolling 24h spend ledger (F2/HITL-4.2)
+    committed_facts = extract_payload_bound_facts(
+        rpc_calls=captured_calls or receipt.get("dry_run_rpc_calls"),
+        currency_code=receipt.get("currency_code"),
+    )
+    committed_delta = int(committed_facts.get("aggregate_daily_micros", 0) or 0)
+    if committed_delta > 0:
+        record_committed_financial_spend(
+            customer_id=cid,
+            delta_micros=committed_delta,
+            currency_code=str(receipt.get("currency_code") or ""),
+            audit_id=str(audit_entry.get("audit_id", "")),
+            operation_summary=operation_summary,
+        )
     print(result.stdout)
     if result.stderr:
         print(result.stderr, file=sys.stderr)

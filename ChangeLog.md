@@ -2,6 +2,60 @@
 
 ## 4.1.0
 
+-   **Financial Request Security Hardening (`set_financial_limits.py`,
+    `run_mutation.py`, `config/hook_guard.py`, `config/config_init.py`,
+    `sidecars/google-ads-a2a-service/server.py`, `tests/`):**
+
+    -   Added structured policy, currency, customer, and explicit lock parsing
+        (`parse_financial_policy()`, `read_financial_policy()`,
+        `resolve_scoped_limits()`) in `set_financial_limits.py` (re-exported via
+        `config/set_financial_limits.py`), supporting optional `[policy]`,
+        `[currency.<ISO>]`, and `[customer.<CID>]` tables and `"LOCKED"` /
+        sparse `= 0` lock directives while preserving the 120-key
+        `config/financial_limits` schema.
+    -   Closed multi-operation batch amplification and sequential spend
+        splitting in `run_mutation.py` and `server.py`: added aggregate batch
+        summation across multi-operation RPCs and sequential Layer 4 calls
+        (`BLOCKED BY FINANCIAL BATCH UPPER LIMIT`, configurable via
+        `max_batch_total_micros`), added a locked, SHA-256 hash-chained rolling
+        24-hour spend ledger (`saved/logs/financial_spend_ledger.jsonl`,
+        `read_rolling_24h_spend()`, `record_committed_financial_spend()`) with
+        fail-closed tamper detection, hash-chained `mutation_audit.jsonl`, and
+        protected `financial_spend_ledger.jsonl` and
+        `GOOGLE_ADS_FINANCIAL_SPEND_LEDGER` in `hook_guard.py`,
+        `config_init.py`, and `server.py`.
+    -   Closed inverse-direction bidding, uncapped strategy, zero-numeric
+        activation, currency arbitrage, and non-monetary spend-multiplier gaps
+        in `run_mutation.py`: enforced `min_target_roas` and
+        `min_target_roas_multiplier` floor limits, blocked uncapped Smart
+        Bidding (`MaximizeConversions`, `MaximizeConversionValue`,
+        `TargetSpend`) and `INFINITE` `AccountBudgetProposal` limits by default,
+        added `detect_non_numeric_financial_risks()` and read-only GAQL
+        `hydrate_financial_context()` elevating campaign unpauses
+        (`status = ENABLED`), shared-budget re-links, opaque
+        `RecommendationService.apply_recommendation`, cleared/extended
+        `end_date`, and Search Partners / Display Network expansion to Tier 1,
+        and blocked unscoped or mismatched account currencies on financial
+        mutations.
+    -   Closed static decoy attribution, `--record-only` bypass, dual-key
+        wrapper, and global fallback unlocking gaps: replaced the `"AssetService"`
+        substring override in `run_mutation.py` with AST call/type attribution
+        (`_infer_services_from_python_ast()`), prohibited `--dry-run --record-only`
+        on executable scripts invoking `validate_only`-capable financial/Tier 1
+        RPCs, enforced strict `min(inner, outer)` dual-key intersection on
+        `GoogleAdsService`/`BatchJobService` (blocking locked `= 0` inner
+        fields), and prevented `all_micros_transactions` from unlocking
+        `AccountBudgetProposalService`/`BillingSetupService` or explicitly
+        locked fields.
+    -   Hardened the verification card and recovery controls in
+        `run_mutation.py`: surfaced ISO currency codes, aggregate batch totals,
+        `30.4x` max monthly exposure, `FINANCIAL RISK ALERT` banners, tightened
+        `5%` + batch-sum + omission drift detection, optional receipt-bound
+        Tier 1/3 challenge confirmation (`--confirm-code` via
+        `require_typed_challenge = true`), and `--pause-from-audit <audit_id>`
+        emergency rollback plan generation; added 11 regression tests in
+        `tests/test_financial_security_hardening.py`.
+
 -   **Post-Audit Code Review Remediation & Cross-Platform Hardening
     (`config/config_init.py`, `config/hook_guard.py`, `hooks.json`,
     `hooks/hooks.json`, `run_mutation.py`, `server.py`, `skills/`, `install.*`,

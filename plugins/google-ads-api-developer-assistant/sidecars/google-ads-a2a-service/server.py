@@ -339,6 +339,10 @@ def _configure_sandbox_writable_env() -> Optional[str]:
         os.path.join(saved_logs, "mutation_audit.jsonl"),
     )
     os.environ.setdefault(
+        "GOOGLE_ADS_FINANCIAL_SPEND_LEDGER",
+        os.path.join(saved_logs, "financial_spend_ledger.jsonl"),
+    )
+    os.environ.setdefault(
         "GOOGLE_ADS_GAQL_CACHE_PATH",
         os.path.join(saved_data, "gaql_validation_cache.json"),
     )
@@ -2373,6 +2377,10 @@ class A2AHandler(BaseHTTPRequestHandler):
                 within_limits, limit_err, _ = check_fn(
                     operation_summary=operation_summary,
                     rpc_calls=financial_rpc_calls,
+                    customer_id=effective_cid or None,
+                    currency_code=(
+                        str(payload.get("currency_code") or "").strip().upper() or None
+                    ),
                 )
                 if not within_limits:
                     self._record_live_audit(
@@ -2539,6 +2547,7 @@ class A2AHandler(BaseHTTPRequestHandler):
         consequences: list[str],
         rpc_calls: Optional[list[dict[str, Any]]] = None,
         create_params: Optional[dict[str, Any]] = None,
+        currency_code: Optional[str] = None,
     ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         """Records a signed dry-run receipt after a validate_only=True create call succeeds."""
         try:
@@ -2571,6 +2580,7 @@ class A2AHandler(BaseHTTPRequestHandler):
                 rpc_calls=rpc_calls,
                 record_only=False,
                 create_params_sha256=create_sha,
+                currency_code=currency_code,
             )
             return receipt, None
         except ValueError as exc:
@@ -2903,11 +2913,29 @@ class A2AHandler(BaseHTTPRequestHandler):
                     consequences=[dry_camp_consequence],
                     rpc_calls=fin_calls,
                     create_params=create_params,
+                    currency_code=(
+                        str(payload.get("currency_code") or "").strip().upper() or None
+                    ),
                 )
                 if receipt:
                     result["receipt_id"] = receipt.get("receipt_id")
                     result["verification_card"] = receipt.get("rendered_verification_card", "")
                 elif hitl_notice:
+                    if any(
+                        tok in hitl_notice
+                        for tok in (
+                            "UNSCOPED FINANCIAL CURRENCY",
+                            "FINANCIAL CURRENCY MISMATCH",
+                            "FINANCIAL VELOCITY LIMIT",
+                            "FINANCIAL VELOCITY LEDGER INTEGRITY",
+                        )
+                    ):
+                        return {
+                            "task_id": task_id,
+                            "status": "HITL_BLOCKED",
+                            "destructive_hint": True,
+                            "error": hitl_notice,
+                        }
                     result["hitl_notice"] = hitl_notice
             else:
                 if clean_budget_rn:
@@ -2938,6 +2966,19 @@ class A2AHandler(BaseHTTPRequestHandler):
                         request_sent_at_iso=now_iso,
                         response_received_at_iso=now_iso,
                     )
+                if not clean_budget_rn and budget_micros > 0:
+                    rec_spend_fn = getattr(
+                        run_mod, "record_committed_financial_spend", None
+                    )
+                    if callable(rec_spend_fn) and not isinstance(
+                        rec_spend_fn, unittest.mock.MagicMock
+                    ):
+                        rec_spend_fn(
+                            customer_id=str(result.get("customer_id") or cust_id_raw),
+                            delta_micros=int(budget_micros),
+                            currency_code=str(payload.get("currency_code") or "").strip().upper(),
+                            operation_summary="CampaignService.mutate_campaigns",
+                        )
             return {
                 "task_id": task_id,
                 "status": "COMPLETED",
