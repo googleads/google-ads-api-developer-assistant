@@ -222,49 +222,63 @@ flow:
 
 ## Commands & Skills
 
+Both Antigravity (`agy`) and Claude Code (`claude`) accept natural language
+prompts for every workflow below. Slash commands are optional shortcuts that
+invoke the same skill directly.
+
 ### How do I validate a GAQL query?
 
 You can check GAQL queries against API metadata and compatibility rules:
 
-*   **Antigravity (Natural Language):** Put `validate:` before your query (for
-    example, `validate: SELECT campaign.id FROM campaign WHERE ...`).
-*   **Claude Code:** Run `/validate-gaql`.
+*   **Natural Language (Antigravity & Claude Code):** Put `validate:` before
+    your query (for example, `validate: SELECT campaign.id FROM campaign WHERE
+    ...`).
+*   **Slash Command (optional shortcut):** `/validate-gaql` (works in both
+    CLIs).
 
 ### How do I check Google Ads API resources, fields, or enums?
 
-*   **Antigravity (Natural Language):** Enter *"Inspect Campaign resource"* or
-    *"Show fields for ConversionActionType enum"*.
-*   **Claude Code:** Run `/inspect-object <resource_or_enum>`.
+*   **Natural Language (Antigravity & Claude Code):** Enter *"Inspect Campaign
+    resource"* or *"Show fields for ConversionActionType enum"*.
+*   **Slash Command (optional shortcut):** `/inspect-object <resource_or_enum>`
+    (works in both CLIs).
 
 ### How do I list accounts under a Manager Account (MCC)?
 
-*   **Antigravity (Natural Language):** Enter *"Get all client customer IDs
-    under manager 123-456-7890"*.
-*   **Claude Code:** Run `/get-cids <manager_cid>`.
+*   **Natural Language (Antigravity & Claude Code):** Enter *"Get all client
+    customer IDs under manager 123-456-7890"*.
+*   **Slash Command (optional shortcut):** `/get-cids-under-mcc <manager_cid>`
+    (works in both CLIs; `/get-cids <manager_cid>` is also available in Claude
+    Code).
 
 ### How do I troubleshoot offline conversion upload errors?
 
-*   **Antigravity (Natural Language):** Enter *"Troubleshoot my conversions for
-    customer 123-456-7890"*.
-*   **Claude Code:** Run `/troubleshoot-conversions`. The assistant checks
-    upload summaries, validates CSV files, and writes diagnostic reports to
-    `saved/data/`.
+*   **Natural Language (Antigravity & Claude Code):** Enter *"Troubleshoot my
+    conversions for customer 123-456-7890"*.
+*   **Slash Command (optional shortcut):** `/troubleshoot-conversions` (works in
+    both CLIs). The assistant checks upload summaries, validates CSV files, and
+    writes diagnostic reports to `saved/data/`.
 
 ### How do I create Performance Max listing filters or URL exclusions?
 
-*   **Antigravity (Natural Language):** Enter *"Create webpage exclusion filters
-    for my PMax campaign"*.
-*   **Claude Code:** Run `/pmax-filter`.
+*   **Natural Language (Antigravity & Claude Code):** Enter *"Create webpage
+    exclusion filters for my PMax campaign"*.
+*   **Slash Command (optional shortcut):** `/pmax-listing-filter` (works in both
+    CLIs; `/pmax-filter` is also available in Claude Code).
 
 ### How do I get explanations or step-by-step instructions?
 
-In Claude Code, use these slash commands:
-
-*   `/explain <concept>`: Gives a 4-part explanation (Big Picture, Analogy,
-    Interconnectedness, Simple Language).
-*   `/step-by-step <task>`: Gives a numbered list of implementation steps.
-*   `/assistant-tutorial`: Starts an interactive guide to the assistant
-    features.
+*   **Natural Language (Antigravity & Claude Code):** Ask *"Explain
+    `<concept>`"*, *"Give me step-by-step instructions to `<task>`"*, or *"Start
+    the assistant tutorial"*.
+*   **Slash Commands (optional shortcuts):**
+    *   `/google-ads-explain <concept>` (or `/explain <concept>` in Claude
+        Code): Gives a 4-part explanation (Big Picture, Analogy,
+        Interconnectedness, Simple Language).
+    *   `/google-ads-step-by-step <task>` (or `/step-by-step <task>` in Claude
+        Code): Gives a numbered list of implementation steps.
+    *   `/assistant-tutorial` (works in both CLIs): Starts an interactive guide
+        to the assistant features.
 
 --------------------------------------------------------------------------------
 

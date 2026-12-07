@@ -112,8 +112,10 @@ The assistant includes tool directories under
 `plugins/google-ads-api-developer-assistant/skills/` and slash commands under
 `plugins/google-ads-api-developer-assistant/commands/`.
 
-You can start each tool with natural language prompts in Antigravity or with
-slash commands in Claude Code:
+You can start each tool with natural language prompts or optional slash
+commands in both Antigravity and Claude Code (Antigravity registers skills as
+`/<skill-name>`; Claude Code also registers the shorter aliases in
+`commands/`):
 
 *   **HITL-Verified Mutations (`/execute-mutation`)**: Runs a two-step
     `--dry-run` (`validate_only=True`) and `--execute` workflow for `create` and
@@ -123,26 +125,31 @@ slash commands in Claude Code:
     `validate_only` parameter.
 *   **Object Inspection (`/inspect-object`)**: Checks API resources, nested
     messages, and enum definitions.
-*   **MCC Account Mapping (`/get-cids`)**: Lists client account hierarchies and
-    sub-account CIDs under manager accounts.
+*   **MCC Account Mapping (`/get-cids-under-mcc`, or `/get-cids` in Claude
+    Code)**: Lists client account hierarchies and sub-account CIDs under manager
+    accounts.
 *   **Conversion Troubleshooting (`/troubleshoot-conversions`)**: Checks
     conversion upload summaries and validates CSV files.
-*   **PMax Listing Filters & URL Exclusions (`/pmax-filter`)**: Creates product
-    partition trees and webpage URL exclusions.
-*   **Structured Explanations (`/explain`, `/step-by-step`,
-    `/assistant-tutorial`)**: Gives 4-part explanations, numbered step lists,
-    and interactive tutorials.
+*   **PMax Listing Filters & URL Exclusions (`/pmax-listing-filter`, or
+    `/pmax-filter` in Claude Code)**: Creates product partition trees and
+    webpage URL exclusions.
+*   **Structured Explanations (`/google-ads-explain` or `/explain`,
+    `/google-ads-step-by-step` or `/step-by-step`, `/assistant-tutorial`)**:
+    Gives 4-part explanations, numbered step lists, and interactive tutorials.
 *   **Environment & Library Sync (`/sync-client-libs`, `/ext-version`)**:
     Updates client libraries and checks the active API version.
 
 ## Key Features
 
 *   **Natural Language Q&A & Conceptual Guidance:** Ask questions about Google
-    Ads API concepts, fields, and usage, or use explanation commands.
+    Ads API concepts, fields, and usage, or use optional slash commands.
 
-    *   *Natural Language:* "What are the available campaign types?", "Tell me
-        about reporting for Performance Max campaigns."
-    *   *Claude Code:* `/explain`, `/step-by-step`, `/assistant-tutorial`
+    *   *Natural Language (Antigravity & Claude Code):* "What are the available
+        campaign types?", "Tell me about reporting for Performance Max
+        campaigns."
+    *   *Slash Command Shortcuts:* `/google-ads-explain` (or `/explain` in
+        Claude Code), `/google-ads-step-by-step` (or `/step-by-step` in Claude
+        Code), `/assistant-tutorial`
 
 *   **Natural Language to GAQL & Client Library Code:** Turn prompts into
     executable code that uses the Google Ads client libraries.
@@ -155,8 +162,7 @@ slash commands in Claude Code:
 *   **Validate Complex GAQL Queries:** Check GAQL queries against API metadata
     and compatibility rules.
 
-    *   *Claude Code:* `/validate-gaql`
-    *   *Natural Language:*
+    *   *Natural Language (Antigravity & Claude Code):*
 
         ```sql
         validate:
@@ -186,6 +192,7 @@ slash commands in Claude Code:
         ORDER BY metrics.clicks DESC
         LIMIT 500
         ```
+    *   *Slash Command Shortcut:* `/validate-gaql`
 
 *   **Direct API Execution:** Run generated Python code directly and see the
     results as tables.
@@ -198,9 +205,10 @@ slash commands in Claude Code:
 *   **Conversion Troubleshooting & Diagnostics:** Create diagnostic reports to
     find offline conversion upload errors.
 
-    *   *Claude Code:* `/troubleshoot-conversions`
-    *   *Natural Language:* *"Troubleshoot my conversions for customer
-        '123-456-7890'."* (Saves reports in `saved/data/`).
+    *   *Natural Language (Antigravity & Claude Code):* *"Troubleshoot my
+        conversions for customer '123-456-7890'."* (Saves reports in
+        `saved/data/`).
+    *   *Slash Command Shortcut:* `/troubleshoot-conversions`
 
 ## Supported Languages
 
@@ -608,16 +616,17 @@ Use these prompts or commands to check for updates during an active session:
     *   *"Check for Google Ads client library updates"*
     *   *"Update the Python client library to the latest release"*
 
-*   **Slash Command (Claude Code):**
+*   **Slash Command (Optional Shortcut — Antigravity & Claude Code):**
 
-    *   Run `/sync-client-libs` to check and update all local client libraries.
+    *   Use `/sync-client-libs` to check and update all local client libraries.
     *   Update one library: `/sync-client-libs python` or
         `/sync-client-libs dotnet`.
 
 *   **Check the Active Version:**
 
-    *   Claude Code: `/ext-version`
-    *   Natural Language: *"What is the active Google Ads API version?"*
+    *   Natural Language (Antigravity & Claude Code): *"What is the active
+        Google Ads API version?"*
+    *   Slash Command Shortcut: `/ext-version`
 
 ### 3. Manual Terminal Updates
 
