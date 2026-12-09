@@ -351,10 +351,21 @@ def get_available_types(api_version: str) -> dict[str, str]:
                     and isinstance(cached_payload.get("types"), dict)
                     and cached_payload["types"]
                 ):
-                    sample_file = next(iter(cached_payload["types"].values()))
-                    if os.path.isfile(sample_file):
-                        _AVAILABLE_TYPES_CACHE[cache_key] = cached_payload["types"]
-                        return dict(cached_payload["types"])
+                    v_dir_real = os.path.normcase(os.path.realpath(v_dir))
+                    cached_types = cached_payload["types"]
+                    paths_confined = all(
+                        isinstance(k, str)
+                        and isinstance(p, str)
+                        and os.path.commonpath(
+                            [v_dir_real, os.path.normcase(os.path.realpath(p))]
+                        )
+                        == v_dir_real
+                        for k, p in cached_types.items()
+                    )
+                    sample_file = next(iter(cached_types.values()))
+                    if paths_confined and os.path.isfile(sample_file):
+                        _AVAILABLE_TYPES_CACHE[cache_key] = cached_types
+                        return dict(cached_types)
         except _JSON_CACHE_ERRORS:
             pass
 

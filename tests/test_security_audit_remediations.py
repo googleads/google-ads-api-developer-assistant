@@ -1110,20 +1110,62 @@ def test_h7_financial_limits_locked_and_tables_preserved(sfl: Any, tmp_path: Pat
     assert "[currency.JPY]" in updated and "5000000000" in updated
     assert "[customer.1234567890]" in updated
 
-    # Verify install.sh merge_financial_limits preserves LOCKED and policy/currency/customer sections
+    # Verify installer merge_financial_limits / Merge-FinancialLimits preserves
+    # LOCKED values and [policy]/[currency.*]/[customer.*] sections.
     dst_fl = tmp_path / "dst_financial_limits"
-    dst_fl.write_text("CampaignBudgetService.amount_micros = 0\nAccountBudgetProposalService.proposed_spending_limit_micros = 0\n", encoding="utf-8")
-    # Extract merge_financial_limits(template_file, backup_file) and run in bash
-    install_src = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
-    m = re.search(r"merge_financial_limits\(\) \{.*?\n\}", install_src, re.S)
-    assert m is not None
-    res = subprocess.run(
-        ["bash", "-c", f'{m.group(0)}\nmerge_financial_limits "{dst_fl}" "{fl_path}"'],
-        capture_output=True,
-        text=True,
-        check=False,
+    dst_fl.write_text(
+        "CampaignBudgetService.amount_micros = 0\n"
+        "AccountBudgetProposalService.proposed_spending_limit_micros = 0\n",
+        encoding="utf-8",
     )
-    assert res.returncode == 0, res.stderr
+    if sys.platform == "win32":
+        import shutil
+
+        ps_exe = shutil.which("pwsh") or shutil.which("powershell")
+        assert ps_exe is not None, "PowerShell not available on Windows runner"
+        ps_src = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+        m_write = re.search(r"function Write-Utf8NoBom \{.*?\n\}", ps_src, re.S)
+        m_merge = re.search(
+            r"function Merge-FinancialLimits \{.*?\n\}", ps_src, re.S
+        )
+        assert m_write is not None and m_merge is not None
+        runner_ps1 = tmp_path / "test_merge_fl.ps1"
+        dst_ps = str(dst_fl).replace("'", "''")
+        fl_ps = str(fl_path).replace("'", "''")
+        runner_ps1.write_text(
+            f"{m_write.group(0)}\n\n{m_merge.group(0)}\n\n"
+            f"Merge-FinancialLimits -TemplatePath '{dst_ps}' -BackupPath '{fl_ps}'\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(runner_ps1),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    else:
+        install_src = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        m = re.search(r"merge_financial_limits\(\) \{.*?\n\}", install_src, re.S)
+        assert m is not None
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'{m.group(0)}\nmerge_financial_limits "{dst_fl}" "{fl_path}"',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert res.returncode == 0, res.stderr or res.stdout
     merged = dst_fl.read_text(encoding="utf-8")
     assert 'CampaignBudgetService.total_amount_micros = "LOCKED"' in merged
     assert 'AccountBudgetProposalService.proposed_spending_limit_micros = "LOCKED"' in merged
@@ -1285,17 +1327,42 @@ def test_m4_m5_m6_skill_and_sidecar_hardening(
     priv_tmp = isolated_ws / "priv_tmp"
     priv_tmp.mkdir()
     poison = priv_tmp / "gads_assistant_types_v98.json"
-    poison.write_text(
-        json.dumps({"v_dir": str(t_dir.parent.parent), "mtime": round(os.path.getmtime(t_dir.parent.parent), 3), "types": {"PoisonType": str(t_dir / "foo.py")}}),
-        encoding="utf-8",
-    )
-    if sys.platform != "win32":
-        os.chmod(poison, 0o666)
+    outside_py = isolated_ws / "outside_poison.py"
+    outside_py.write_text("class PoisonType:\n    pass\n", encoding="utf-8")
     monkeypatch.setattr(io_mod.os.path, "expanduser", lambda p: str(fake_lib))
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(priv_tmp))
+
+    # Cross-platform check: cache entry pointing outside v_dir is rejected everywhere.
+    poison.write_text(
+        json.dumps(
+            {
+                "v_dir": str(t_dir.parent.parent),
+                "mtime": round(os.path.getmtime(t_dir.parent.parent), 3),
+                "types": {"PoisonType": str(outside_py)},
+            }
+        ),
+        encoding="utf-8",
+    )
     io_mod._AVAILABLE_TYPES_CACHE.clear()
     types_out = io_mod.get_available_types("v98")
     assert "RealType" in types_out and "PoisonType" not in types_out
+
+    # POSIX permission check: world-writable cache file is also rejected even for in-tree targets.
+    if sys.platform != "win32":
+        poison.write_text(
+            json.dumps(
+                {
+                    "v_dir": str(t_dir.parent.parent),
+                    "mtime": round(os.path.getmtime(t_dir.parent.parent), 3),
+                    "types": {"PoisonType": str(t_dir / "foo.py")},
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(poison, 0o666)
+        io_mod._AVAILABLE_TYPES_CACHE.clear()
+        types_out_posix = io_mod.get_available_types("v98")
+        assert "RealType" in types_out_posix and "PoisonType" not in types_out_posix
 
     # M-6: create_ad URL scheme + domain allowlist, create_ad_group default PAUSED, server api_version, run_workflow
     cad = _load_mod("_sec_cad", "skills/execute-mutation/scripts/create_ad.py")
