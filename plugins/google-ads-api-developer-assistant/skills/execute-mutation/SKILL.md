@@ -21,6 +21,9 @@ When a user requests a write or mutation operation against the Google Ads API (`
 
 Live mutations without both `execute_mutates = true` in `config/assistant_config` and a verified `validate_only=True` dry-run receipt (`saved/data/last_dry_run.json`) are deterministically blocked by the `PreToolUse` hook.
 
+> **Tier 0 Account Access & Linking Services — Read-Only by Default:**
+> Services that grant user access, create child accounts, approve multi-party auth, or link manager/product/data accounts (`CustomerUserAccessService`, `CustomerUserAccessInvitationService`, `CustomerManagerLinkService`, `CustomerClientLinkService`, `AccountLinkService`, `ProductLinkService`, `ProductLinkInvitationService`, `DataLinkService`, `MultiPartyAuthReviewService`, and `CustomerService.create_customer_client`) are classified as **Tier 0**. Live `--execute` is blocked (`BLOCKED_TIER0_ACCOUNT_ACCESS_POSTURE`) across the `PreToolUse` hook, `run_mutation.py`, Layer 4 gRPC interceptor, and MCP/A2A sidecar until an Account Owner explicitly opts in with `allow_account_access_mutates = true` (`python3 "$GADS_DIR/config/config_init.py" --allow-account-access-mutates true`).
+>
 > **Tier 1 Financial Services — Read-Only by Default:**
 > Every mutation is classified into Policy Tier 1, 2, or 3, and the tier is shown on the verification card. Tier 1 covers the services that directly commit money: `CampaignBudgetService`, `AccountBudgetProposalService`, `BillingSetupService`, `BiddingStrategyService`, `BiddingSeasonalityAdjustmentService`, and `BiddingDataExclusionService`. A wrapper call (`GoogleAdsService.mutate`, `BatchJobService`) that carries a Tier 1 inner operation is also Tier 1.
 > - `--dry-run` (`validate_only=True`) works for Tier 1 services as usual.

@@ -270,6 +270,21 @@ def get_cids_under_mcc(
         sys.exit(1)
 
 
+def _sanitize_untrusted_text(val: str) -> str:
+    """Strips control/CR/LF characters from API-returned descriptive text."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(val or "")).strip()
+
+
+def _csv_safe_cell(val: Any) -> Any:
+    """Neutralizes spreadsheet formula-injection prefixes (=, +, -, @, tab, CR)."""
+    if not isinstance(val, str):
+        return val
+    cleaned = _sanitize_untrusted_text(val)
+    if cleaned and cleaned[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{cleaned}"
+    return cleaned
+
+
 def _extract_row_fields(row: Any) -> tuple[str, int, bool, str, str]:
     """Extracts (cid, level, is_mcc, descriptive_name, status) from a row."""
     cid, level, is_mcc = str(row[0]), int(row[1]), bool(row[2])
@@ -387,9 +402,9 @@ def main() -> None:
                 for cid, level, is_mcc, desc_name, status_str in extracted:
                     row_vals: list[Any] = [cid, level, is_mcc]
                     if has_names:
-                        row_vals.append(desc_name)
+                        row_vals.append(_csv_safe_cell(desc_name))
                     if has_status:
-                        row_vals.append(status_str)
+                        row_vals.append(_csv_safe_cell(status_str))
                     writer.writerow(row_vals)
             if not args.json:
                 print(f"SUCCESS: Results saved to {csv_path}")
@@ -441,9 +456,10 @@ def main() -> None:
             print("-" * 56)
             for cid, level, is_mcc, desc_name, status_str in display_rows:
                 is_mcc_str = "Yes" if is_mcc else "No"
-                suffix = f" ({status_str})" if status_str else ""
+                safe_name = _sanitize_untrusted_text(desc_name)
+                suffix = f" ({_sanitize_untrusted_text(status_str)})" if status_str else ""
                 print(
-                    f"{cid:<15} {level:<7} {is_mcc_str:<8} {desc_name}{suffix}"
+                    f"{cid:<15} {level:<7} {is_mcc_str:<8} {safe_name}{suffix}"
                 )
         else:
             print(f"{'Customer ID':<15} {'Level':<7} {'Is MCC':<8}")

@@ -1705,6 +1705,8 @@ def parse_financial_policy(raw_text: str) -> Dict[str, Any]:
         ):
             if isinstance(raw_pol.get(b_key), bool):
                 policy[b_key] = raw_pol[b_key]
+                if b_key == "require_currency_match" and raw_pol[b_key]:
+                    policy["require_currency_match_explicit"] = True
         for i_key in ("max_batch_total_micros", "max_rolling_24h_micros"):
             val = _coerce_parsed_limit_value(raw_pol.get(i_key), "int64")
             if val is not None:
@@ -1815,8 +1817,24 @@ def resolve_scoped_limits(
         )
         matched_scope = True
 
+    configured_cur = str(pol.get("account_currency", "") or "").strip().upper()
+    if not cur_clean and not matched_scope:
+        if (
+            configured_cur
+            or bool(curr_tables)
+            or bool(pol.get("require_currency_match_explicit", False))
+        ):
+            return (
+                eff_limits,
+                eff_locks,
+                "BLOCKED BY FINANCIAL POLICY (MISSING CURRENCY): "
+                f"Currency-scoped financial policy is active in {cfg_display}, "
+                "but no target account currency_code was supplied or hydrated. "
+                "Pass --currency-code <ISO> or hydrate customer.currency_code "
+                "to prevent cross-currency unit arbitrage.",
+            )
+
     if cur_clean and not matched_scope:
-        configured_cur = str(pol.get("account_currency", "") or "").strip().upper()
         if configured_cur:
             if cur_clean != configured_cur:
                 return (
@@ -1981,6 +1999,98 @@ def _is_repo_source_plugin_dir(plugin_root: str) -> bool:
     return os.path.exists(os.path.join(norm, ".git"))
 
 
+def _extract_preserved_toml_directives(
+    raw_text: str, updated_keys: Set[str]
+) -> Tuple[Set[str], str]:
+    """Extracts top-level 'LOCKED' keys and [policy]/[currency.*]/[customer.*] blocks to preserve."""
+    locked_keys: Set[str] = set()
+    preserved_sections: List[str] = []
+    if not raw_text or not raw_text.strip():
+        return locked_keys, ""
+
+    try:
+        loaded = tomllib.loads(raw_text)
+    except (tomllib.TOMLDecodeError, TypeError, ValueError):
+        return locked_keys, ""
+    if not isinstance(loaded, dict):
+        return locked_keys, ""
+
+    # Preserve top-level "LOCKED" values unless explicitly overwritten by caller
+    top_flat = flatten_toml_limits(loaded)
+    for k, v in top_flat.items():
+        if isinstance(v, str) and v.strip().upper() == "LOCKED":
+            try:
+                canon_k = resolve_limit_key(k)
+            except (KeyError, ValueError):
+                canon_k = k
+            if canon_k not in updated_keys:
+                locked_keys.add(canon_k)
+
+    def _fmt_toml_val(val: Any) -> str:
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, (int, float)):
+            return str(val)
+        return json.dumps(str(val))
+
+    raw_pol = loaded.get("policy")
+    if isinstance(raw_pol, dict) and raw_pol:
+        sec_lines = ["", "[policy]"]
+        for pk, pv in raw_pol.items():
+            if not isinstance(pv, dict):
+                sec_lines.append(f"{pk} = {_fmt_toml_val(pv)}")
+        preserved_sections.extend(sec_lines)
+
+    for scope_name in ("currency", "customer"):
+        raw_scope = loaded.get(scope_name)
+        if isinstance(raw_scope, dict):
+            for scope_id, tbl in raw_scope.items():
+                if not isinstance(tbl, dict) or not tbl:
+                    continue
+                sec_lines = ["", f"[{scope_name}.{scope_id}]"]
+                flat_tbl = flatten_toml_limits(tbl)
+                for fk, fv in flat_tbl.items():
+                    sec_lines.append(f"{fk} = {_fmt_toml_val(fv)}")
+                preserved_sections.extend(sec_lines)
+
+    extra_block = "\n".join(preserved_sections)
+    if extra_block:
+        extra_block += "\n"
+    return locked_keys, extra_block
+
+
+def _apply_preserved_directives(
+    base_content: str, locked_keys: Set[str], extra_block: str
+) -> str:
+    """Re-applies preserved 'LOCKED' markers and structured TOML sections onto formatted content."""
+    out = base_content
+    if locked_keys:
+        applied: Set[str] = set()
+        new_lines: List[str] = []
+        kv_re = re.compile(r"^(\s*)([A-Za-z0-9_.]+)(\s*=\s*)([^#\r\n]+?)(\s*#.*)?(\r?\n?)$")
+        for raw_ln in out.splitlines(keepends=True):
+            m = kv_re.match(raw_ln)
+            if m and m.group(2) in locked_keys:
+                applied.add(m.group(2))
+                comment = m.group(5) or ""
+                nl = m.group(6) or "\n"
+                new_lines.append(f'{m.group(1)}{m.group(2)}{m.group(3)}"LOCKED"{comment}{nl}')
+            else:
+                new_lines.append(raw_ln)
+        remaining = sorted(locked_keys - applied)
+        if remaining:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines.append("\n")
+            for rk in remaining:
+                new_lines.append(f'{rk} = "LOCKED"\n')
+        out = "".join(new_lines)
+    if extra_block:
+        if out and not out.endswith("\n"):
+            out += "\n"
+        out += extra_block
+    return out
+
+
 def write_financial_limits(
     updates: Dict[str, Union[int, float]],
     config_dir: Optional[str] = None,
@@ -1998,6 +2108,13 @@ def write_financial_limits(
     current_limits, active_path = read_financial_limits(
         config_dir=config_dir, config_file=config_file
     )
+    existing_raw_text = ""
+    if active_path and os.path.isfile(active_path):
+        try:
+            with open(active_path, "r", encoding="utf-8") as ef:
+                existing_raw_text = ef.read()
+        except OSError:
+            existing_raw_text = ""
 
     target_paths: List[str] = []
     if config_file:
@@ -2074,9 +2191,9 @@ def write_financial_limits(
                     if os.path.isfile(tp):
                         try:
                             with open(tp, "r", encoding="utf-8") as f:
-                                current_limits = parse_financial_limits(
-                                    f.read()
-                                )
+                                tp_text = f.read()
+                                current_limits = parse_financial_limits(tp_text)
+                                existing_raw_text = tp_text
                             break
                         except OSError:
                             continue
@@ -2094,7 +2211,14 @@ def write_financial_limits(
                             target_paths.append(g_path)
 
     current_limits.update(validated_updates)
-    content = format_financial_limits_config(current_limits)
+    locked_keys, extra_sections = _extract_preserved_toml_directives(
+        existing_raw_text, set(validated_updates.keys())
+    )
+    content = _apply_preserved_directives(
+        format_financial_limits_config(current_limits),
+        locked_keys,
+        extra_sections,
+    )
 
     primary_written: Optional[str] = None
     for path in target_paths:

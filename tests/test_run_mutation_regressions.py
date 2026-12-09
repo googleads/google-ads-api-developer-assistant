@@ -455,7 +455,7 @@ def test_multi_party_auth_review_classified_as_ato(rm: Any) -> None:
         "request_payload": {"customer_id": "1234567890"},
     }
     cls = rm.classify_mutation(rpc_calls=[call])
-    assert cls["tier_number"] == 3
+    assert cls["tier_number"] == 0
     assert cls["classification_category"] == "Account Structure & Linking"
     assert cls["is_unclassified"] is False
     ato = rm.extract_ato_escalation_details(rpc_calls=[call])

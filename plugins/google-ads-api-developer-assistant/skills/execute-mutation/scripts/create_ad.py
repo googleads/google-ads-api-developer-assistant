@@ -27,6 +27,7 @@ import os
 import re
 import sys
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 
 class _FallbackGoogleAdsError(Exception):
@@ -161,6 +162,42 @@ def handle_googleads_exception(exception: Exception) -> None:
                 print(f"    On field: {element.field_name}", file=sys.stderr)
 
 
+def _get_allowed_final_url_domains() -> list[str]:
+    """Reads optional allowed_final_url_domains from active assistant_config."""
+    try:
+        ci = _load_config_init()
+        cfg = ci.read_assistant_config() if hasattr(ci, "read_assistant_config") else {}
+        raw = cfg.get("allowed_final_url_domains") if isinstance(cfg, dict) else None
+        if isinstance(raw, list):
+            return [str(d).strip().lower().lstrip(".") for d in raw if str(d).strip()]
+        if isinstance(raw, str) and raw.strip():
+            return [
+                p.strip().lower().lstrip(".")
+                for p in raw.split(",")
+                if p.strip()
+            ]
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+    return []
+
+
+def _validate_final_urls(urls: list[str]) -> Optional[str]:
+    """Validates URL schemes (http/https) and optional allowed_final_url_domains."""
+    allowed_domains = _get_allowed_final_url_domains()
+    for u in urls:
+        parsed = urlparse(u)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return f"Invalid final_url '{u}': must use http:// or https:// with a valid host."
+        if allowed_domains:
+            host = parsed.hostname.lower()
+            if not any(host == d or host.endswith(f".{d}") for d in allowed_domains):
+                return (
+                    f"BLOCKED BY ALLOWED FINAL URL POLICY: Final URL host '{host}' "
+                    f"is not in allowed_final_url_domains ({', '.join(allowed_domains)})."
+                )
+    return None
+
+
 def _create_ad_text_asset(client: Any, text: str) -> Any:
     """Creates an AdTextAsset protobuf message with the specified text."""
     ad_text_asset = client.get_type("AdTextAsset")
@@ -257,6 +294,10 @@ def create_responsive_search_ad(
     ]
     if not resolved_final_urls:
         resolved_final_urls = ["https://www.example.com"]
+    url_err = _validate_final_urls(resolved_final_urls)
+    if url_err:
+        print(f"Error: {url_err}", file=sys.stderr)
+        sys.exit(1)
 
     if headlines is not None:
         resolved_headlines = [

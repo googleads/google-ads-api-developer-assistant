@@ -13,6 +13,16 @@
         ]
       },
       {
+        "matcher": "run_workflow",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -c \"import json,os,runpy,sys; sys.argv=['hook_guard.py','--cli','agy','--event','PreToolUse']; c=[os.path.join(e,'config','hook_guard.py') for e in (os.environ.get('PLUGIN_ROOT'),os.environ.get('CLAUDE_PLUGIN_ROOT'),os.environ.get('GOOGLE_ADS_ASSISTANT_DIR')) if e]+[os.path.expanduser('~/.gemini/config/plugins/google-ads-api-developer-assistant/config/hook_guard.py'),os.path.expanduser('~/.claude/plugins/google-ads-assistant-local/plugins/google-ads-api-developer-assistant/config/hook_guard.py')]; p=next((f for f in c if os.path.isfile(f)),None); p=p or (os.path.join(os.getcwd(),'config','hook_guard.py') if os.path.isfile('plugin.json') and os.path.isfile('hooks.json') and os.path.isfile(os.path.join('config','hook_guard.py')) and 'google-ads-api-developer-assistant' in open('plugin.json',encoding='utf-8-sig',errors='ignore').read(4096) else None); runpy.run_path(p,run_name='__main__') if p else print(json.dumps({'decision':'deny','reason':'BLOCKED BY HITL MUTATION GUARD: config/hook_guard.py was not found in the installed plugin. Reinstall the Google Ads API Developer Assistant.'}))\"",
+            "timeout": 15
+          }
+        ]
+      },
+      {
         "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
         "hooks": [
           {

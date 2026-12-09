@@ -381,6 +381,12 @@ def _mask_gclid(gclid: str) -> str:
     return f"{clean[:6]}...{clean[-6:]}"
 
 
+def _sanitize_untrusted_name(val: Any, fallback: str = "N/A") -> str:
+    """Strips control/CR/LF characters from untrusted API-returned resource names."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(val or "")).strip()
+    return cleaned or fallback
+
+
 def troubleshoot_conversions(
     client: Any,
     customer_id: str,
@@ -479,7 +485,9 @@ def troubleshoot_conversions(
 
         for row in results:
             cts = row.customer.conversion_tracking_setting
-            cust_name = getattr(row.customer, "descriptive_name", "N/A")
+            cust_name = _sanitize_untrusted_name(
+                getattr(row.customer, "descriptive_name", "N/A"), "N/A"
+            )
             terms_accepted = bool(
                 getattr(cts, "accepted_customer_data_terms", False)
             )
@@ -702,8 +710,9 @@ def troubleshoot_conversions(
         else:
             for row in results:
                 asum = row.offline_conversion_upload_conversion_action_summary
-                act_name = str(
-                    getattr(asum, "conversion_action_name", "UNKNOWN")
+                act_name = _sanitize_untrusted_name(
+                    getattr(asum, "conversion_action_name", "UNKNOWN"),
+                    "UNKNOWN",
                 )
                 act_total = int(getattr(asum, "total_event_count", 0) or 0)
                 act_success = int(

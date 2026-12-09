@@ -926,6 +926,7 @@ class TestAudit2SecurityParityAndResilienceRegressions:
         )
         assert dry_acct["status"] == "COMPLETED"
 
+        monkeypatch.setenv("GOOGLE_ADS_ALLOW_ACCOUNT_ACCESS_MUTATES", "true")
         ato_live = h.handle_create_account(
             "t-live-a-bad",
             {

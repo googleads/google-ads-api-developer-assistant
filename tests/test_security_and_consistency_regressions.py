@@ -124,9 +124,13 @@ class TestHooksJsonAndGuardrailSecurity:
         )
         assert dec_chain == "deny"
 
-        # Pure linter chain still allowed
+        # Pure linter chain still allowed in a clean workspace with verified tests
+        clean_tests = tmp_path / "tests"
+        clean_tests.mkdir(exist_ok=True)
+        (clean_tests / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
         dec_linter, _ = config_init.evaluate_mutation_guard(
-            f"ruff check {evil_script} && pytest -q"
+            f"ruff check {evil_script} && pytest -q",
+            workspace_cwd=str(tmp_path),
         )
         assert dec_linter == "allow"
 
@@ -1543,6 +1547,7 @@ class TestComprehensiveBranchCoverageAndEdgeCases:
             )["status"]
             == "COMPLETED"
         )
+        monkeypatch.setenv("GOOGLE_ADS_ALLOW_ACCOUNT_ACCESS_MUTATES", "true")
         assert (
             h.handle_create_account(
                 "t-ca-live",

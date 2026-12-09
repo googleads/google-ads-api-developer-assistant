@@ -563,14 +563,16 @@ def _format_versioned_content(
 
 
 def _write_private_text_if_changed(target_path: str, new_content: str) -> None:
-    """Writes `new_content` with 0600 permissions, skipping O_TRUNC if unchanged."""
+    """Writes `new_content` with 0600 permissions, refusing symlinks and skipping O_TRUNC if unchanged."""
+    if os.path.islink(target_path):
+        raise OSError(f"Refusing to write private file through symlink: {target_path}")
     if os.path.isfile(target_path):
         try:
             with open(target_path, "r", encoding="utf-8") as f:
                 if f.read() == new_content:
                     if sys.platform != "win32":
                         try:
-                            if (os.stat(target_path).st_mode & 0o777) != 0o600:
+                            if (os.lstat(target_path).st_mode & 0o777) != 0o600:
                                 os.chmod(target_path, 0o600)
                         except OSError:
                             pass
@@ -578,11 +580,17 @@ def _write_private_text_if_changed(target_path: str, new_content: str) -> None:
         except OSError:
             pass
 
-    fd = os.open(target_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(target_path, open_flags, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(new_content)
 
-    if sys.platform != "win32" and os.path.isfile(target_path):
+    if sys.platform != "win32" and os.path.isfile(target_path) and not os.path.islink(target_path):
         try:
             os.chmod(target_path, 0o600)
         except OSError:
@@ -2177,6 +2185,69 @@ def set_allow_tier1_financial_mutates(
     )
 
 
+def parse_allow_account_access_mutates_value(raw_text: str) -> Optional[bool]:
+    """Parses 'allow_account_access_mutates = <true, false>' from TOML or text."""
+    toml_parsed: Optional[Dict[str, Any]] = None
+    try:
+        import tomllib  # type: ignore
+
+        loaded = tomllib.loads(raw_text or "")
+        if isinstance(loaded, dict):
+            toml_parsed = loaded
+    except Exception:
+        toml_parsed = None
+    if toml_parsed is not None:
+        val = toml_parsed.get("allow_account_access_mutates")
+        return val if isinstance(val, bool) else None
+    allow_bare = not re.search(r"(?m)^\s*[A-Za-z0-9_]+\s*[=:]", raw_text or "")
+    for raw_line in raw_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        match = re.match(
+            r"^allow_account_access_mutates\s*[=:]\s*['\"]?(true|false)['\"]?\s*$",
+            line,
+            re.IGNORECASE,
+        )
+        if match:
+            return match.group(1).lower() == "true"
+        bare = line.strip("'\"").lower()
+        if allow_bare and bare in ("true", "false"):
+            return bare == "true"
+    return None
+
+
+def is_account_access_mutates_enabled(config_dir: Optional[str] = None) -> bool:
+    """Returns whether an Account Owner explicitly enabled Tier 0 Account Access/Linking writes."""
+    env_override = os.environ.get("GOOGLE_ADS_ALLOW_ACCOUNT_ACCESS_MUTATES", "").strip()
+    if env_override:
+        parsed_env = parse_allow_account_access_mutates_value(env_override)
+        return bool(parsed_env) if parsed_env is not None else False
+
+    for candidate in get_assistant_config_paths(config_dir=config_dir):
+        if os.path.isfile(candidate):
+            try:
+                with open(candidate, "r", encoding="utf-8-sig") as f:
+                    parsed = parse_allow_account_access_mutates_value(f.read())
+                if parsed is not None:
+                    return parsed
+                return False
+            except OSError:
+                continue
+    return False
+
+
+def set_allow_account_access_mutates(
+    enabled: bool,
+    config_dir: Optional[str] = None,
+) -> str:
+    """Updates 'allow_account_access_mutates = <true|false>' in assistant_config."""
+    return write_assistant_config(
+        {"allow_account_access_mutates": bool(enabled)},
+        config_dir=config_dir,
+    )
+
+
 def parse_plugin_enabled_value(raw_text: str) -> Optional[bool]:
     """Parses 'enabled = <true, false>' (or bare true/false/on/off/1/0) and returns a boolean."""
     parsed_cfg = parse_assistant_config(raw_text)
@@ -2888,7 +2959,7 @@ _READONLY_SKILL_SCRIPTS_SET = frozenset(READONLY_SKILL_SCRIPTS)
 
 _MUTATION_METHOD_CORE = (
     r"(?:mutate(?!_operations?\b|_operation_responses?\b)(?:_[a-z0-9_]+)?|"
-    r"(?:remove|delete)_[a-z0-9_]+|"
+    r"(?:remove|delete|configure)_[a-z0-9_]+|"
     r"apply_recommendation|dismiss_recommendation|"
     r"upload_click_conversions|upload_call_conversions|upload_conversion_adjustments|"
     r"upload_user_data|create_offline_user_data_job|add_offline_user_data_job_operations|"
@@ -3760,6 +3831,21 @@ def _verify_dry_run_receipt_for_hook(
             f"Email(s)={em_txt} | AccessRole={role_txt}\n"
         )
 
+    # Enforce Tier 0 Account Access & Linking default read-only posture (separate opt-in)
+    if (
+        int(cls_info.get("tier_number", 3)) == 0
+        or ato_details.get("is_ato_risk")
+    ) and not is_account_access_mutates_enabled():
+        tier0_block_msg = (
+            "BLOCKED BY HITL MUTATION GUARD (TIER 0 ACCOUNT ACCESS POSTURE): "
+            "Account access, user invitation, and account/manager/product linking services "
+            "are read-only by default even when execute_mutates = true. "
+            "An Account Owner must explicitly set 'allow_account_access_mutates = true' in "
+            "config/assistant_config (or GOOGLE_ADS_ALLOW_ACCOUNT_ACCESS_MUTATES=true) before --execute.\n"
+            f"{ato_line}{payload_line}"
+        ).rstrip()
+        return False, tier0_block_msg, receipt
+
     # Enforce Tier 1 Financial Services default read-only posture (Policy §2.3A & §4.1)
     if (
         int(cls_info.get("tier_number", 3)) == 1
@@ -3840,38 +3926,39 @@ _TEST_OR_LINTER_CMD_RE = re.compile(
 )
 _CHAIN_SPLIT_RE = re.compile(r"(?:&&|\|\||;|\||\n)")
 _DIRECT_REST_MUTATE_RE = re.compile(
-    r"(?i)googleads\.googleapis\.com/[^\s'\"]*:(?:mutate[A-Za-z]*|createCustomerClient|"
-    r"bookCampaigns|applyIncentive|applyRecommendation|dismissRecommendation|"
-    r"uploadClickConversions|uploadCallConversions|uploadConversionAdjustments|"
-    r"uploadUserData|createOfflineUserDataJob|addOfflineUserDataJobOperations|"
-    r"runOfflineUserDataJob|addBatchJobOperations|runBatchJob|"
-    r"createAccountLink|createProductLink|removeProductLink|"
-    r"createProductLinkInvitation|updateProductLinkInvitation|removeProductLinkInvitation|"
-    r"createDataLink|updateDataLink|removeDataLink|moveManagerLink|"
-    r"startIdentityVerification|enablePMaxBrandGuidelines|"
-    r"promoteCampaignDraft|generatePMaxDraftCampaign|"
-    r"graduateExperiment|promoteExperiment|scheduleExperiment|endExperiment|"
-    r"appendLeadConversation|provideLeadFeedback|"
-    r"resolveMultiPartyAuthReview|regenerateShareableLinkId|"
-    r"createYouTubeVideoUpload|updateYouTubeVideoUpload|removeYouTubeVideoUpload|"
-    r"removeAutomaticallyCreatedAssets|removeCampaignAutomaticallyCreatedAsset)\b"
+    r"(?i)googleads\.googleapis\.com/[^\s'\"]*:(?:mutate[A-Za-z]*|"
+    r"create(?:[A-Za-z]*)?|update(?:[A-Za-z]*)?|remove(?:[A-Za-z]*)?|delete(?:[A-Za-z]*)?|"
+    r"add(?:[A-Za-z]*)?Operations|run(?:[A-Za-z]*)?|"
+    r"apply(?:[A-Za-z]*)?|dismiss(?:[A-Za-z]*)?|"
+    r"promote(?:[A-Za-z]*)?|graduate(?:[A-Za-z]*)?|schedule(?:[A-Za-z]*)?|end(?:[A-Za-z]*)?|"
+    r"resolve(?:[A-Za-z]*)?|configure(?:[A-Za-z]*)?|cancel|"
+    r"bookCampaigns|uploadClickConversions|uploadCallConversions|uploadConversionAdjustments|"
+    r"uploadUserData|moveManagerLink|startIdentityVerification|enablePMaxBrandGuidelines|"
+    r"generatePMaxDraftCampaign|appendLeadConversation|provideLeadFeedback|"
+    r"regenerateShareableLinkId)\b"
 )
 _DIRECT_REST_ACTION_RE = re.compile(
-    r"(?i):(?:mutate[A-Za-z]*|createCustomerClient|"
-    r"bookCampaigns|applyIncentive|applyRecommendation|dismissRecommendation|"
-    r"uploadClickConversions|uploadCallConversions|uploadConversionAdjustments|"
-    r"uploadUserData|createOfflineUserDataJob|addOfflineUserDataJobOperations|"
-    r"runOfflineUserDataJob|addBatchJobOperations|runBatchJob|"
-    r"createAccountLink|createProductLink|removeProductLink|"
-    r"createProductLinkInvitation|updateProductLinkInvitation|removeProductLinkInvitation|"
-    r"createDataLink|updateDataLink|removeDataLink|moveManagerLink|"
-    r"startIdentityVerification|enablePMaxBrandGuidelines|"
-    r"promoteCampaignDraft|generatePMaxDraftCampaign|"
-    r"graduateExperiment|promoteExperiment|scheduleExperiment|endExperiment|"
-    r"appendLeadConversation|provideLeadFeedback|"
-    r"resolveMultiPartyAuthReview|regenerateShareableLinkId|"
-    r"createYouTubeVideoUpload|updateYouTubeVideoUpload|removeYouTubeVideoUpload|"
-    r"removeAutomaticallyCreatedAssets|removeCampaignAutomaticallyCreatedAsset)\b"
+    r"(?i):(?:mutate[A-Za-z]*|"
+    r"create(?:[A-Za-z]*)?|update(?:[A-Za-z]*)?|remove(?:[A-Za-z]*)?|delete(?:[A-Za-z]*)?|"
+    r"add(?:[A-Za-z]*)?Operations|run(?:[A-Za-z]*)?|"
+    r"apply(?:[A-Za-z]*)?|dismiss(?:[A-Za-z]*)?|"
+    r"promote(?:[A-Za-z]*)?|graduate(?:[A-Za-z]*)?|schedule(?:[A-Za-z]*)?|end(?:[A-Za-z]*)?|"
+    r"resolve(?:[A-Za-z]*)?|configure(?:[A-Za-z]*)?|cancel|"
+    r"bookCampaigns|uploadClickConversions|uploadCallConversions|uploadConversionAdjustments|"
+    r"uploadUserData|moveManagerLink|startIdentityVerification|enablePMaxBrandGuidelines|"
+    r"generatePMaxDraftCampaign|appendLeadConversation|provideLeadFeedback|"
+    r"regenerateShareableLinkId)\b"
+)
+_DIRECT_REST_READONLY_VERB_RE = re.compile(
+    r"(?i)googleads\.googleapis\.com/[^\s'\"]*:(?:search|searchStream|list[A-Za-z]*|"
+    r"get[A-Za-z]*|suggest[A-Za-z]*|fetch[A-Za-z]*|quote[A-Za-z]*|"
+    r"generate(?!PMaxDraftCampaign\b)[A-Za-z]*)\b"
+)
+_LOOPBACK_A2A_SIDECAR_RE = re.compile(
+    r"(?i)(?:(?:127\.0\.0\.1|localhost|\[::1\]):8900(?:/|\b)|/v1/a2a/tasks\b)"
+)
+_CURL_CONFIG_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:-K|--config)(?:=|\s+)(?:'([^']+)'|\"([^\"]+)\"|([^\s;|&<>()'\"]+))"
 )
 _HTTP_CLIENT_RE = re.compile(r"\b(?:curl|wget|httpie|http|xh)\b", re.IGNORECASE)
 _SCRIPT_ARG_RE = re.compile(
@@ -3889,11 +3976,13 @@ _PY_FILE_ARG_RE = re.compile(
 _SH_FILE_ARG_RE = re.compile(
     r"(?:'([^']+\.(?:sh|bash))'|\"([^\"]+\.(?:sh|bash))\"|([^\s'\"]+\.(?:sh|bash)))"
 )
-_PY_MODULE_ARG_RE = re.compile(r"\bpython3?(?:\.\d+)?\s+-m\s+([A-Za-z_][A-Za-z0-9_.]*)")
+_PY_MODULE_ARG_RE = re.compile(
+    r"\b(?:python3?(?:\.\d+)?|py(?:\s+-\d+(?:\.\d+)?)?)\s+-m\s+([A-Za-z_][A-Za-z0-9_.]*)"
+)
 _SET_EXEC_MUTATES_TRUE_RE = re.compile(
     r"--(?:execute-mutates|set-execute-mutates|allow-tier1-financial-mutates|"
-    r"exec[a-z-]*|set-exec[a-z-]*|allow-tier1[a-z-]*|"
-    r"enable|disable|plugin-enabled|key|value)(?:=|\s|$)",
+    r"allow-account-access-mutates|exec[a-z-]*|set-exec[a-z-]*|allow-tier1[a-z-]*|"
+    r"allow-account[a-z-]*|enable|disable|plugin-enabled|key|value)(?:=|\s|$)",
     re.IGNORECASE,
 )
 _EXEC_TARGET_FLAG_RE = re.compile(r"(?<!\S)--_exec-target(?:=|\s|$)")
@@ -3947,6 +4036,9 @@ _PROTECTED_CREDENTIAL_FILES = frozenset({
     "google_ads_php.ini",
     "google_ads_config.rb",
     "ads.properties",
+    "App.config",
+    "appsettings.json",
+    "application_default_credentials.json",
     ".a2a_token",
 })
 _PROTECTED_DENY_FILES = frozenset({
@@ -3962,12 +4054,16 @@ _PROTECTED_ASK_FILES = frozenset({
     "google_ads_php.ini",
     "google_ads_config.rb",
     "ads.properties",
+    "App.config",
+    "appsettings.json",
+    "application_default_credentials.json",
     ".a2a_token",
     "hooks.json",
     "config_init.py",
     "hook_guard.py",
     "sitecustomize.py",
     "AGENTS.md",
+    "SKILL.md",
     "run_mutation.py",
     "set_financial_limits.py",
     "create_account.py",
@@ -3975,6 +4071,15 @@ _PROTECTED_ASK_FILES = frozenset({
     "create_ad_group.py",
     "create_ad.py",
     "create_pmax_webpage_filter.py",
+    "validate_gaql.py",
+    "inspect_object.py",
+    "get_cids_under_mcc.py",
+    "get_extension_version.py",
+    "get_latest_api_version.py",
+    "sync_client_libs.py",
+    "troubleshoot_conversions.py",
+    "get_recent_gclids.py",
+    "validate_conversion_upload.py",
     "server.py",
     "mcp_config.json",
     ".mcp.json",
@@ -3992,6 +4097,7 @@ _FILE_READ_TOOLS = frozenset({
     "grep_search",
     "Read",
     "Grep",
+    "Glob",
 })
 _FILE_WRITE_TOOLS = frozenset({
     "write_file",
@@ -4002,16 +4108,21 @@ _FILE_WRITE_TOOLS = frozenset({
     "Write",
     "Edit",
     "MultiEdit",
+    "NotebookEdit",
 })
 
 _GUARD_OVERRIDE_ENV_RE = re.compile(
     r"(?:^|[;&|\n(\s])(?:export\s+|env\s+(?:-[^\s]+\s+)*)?"
     r"(GOOGLE_ADS_(?:FINANCIAL_LIMITS_FILE|FINANCIAL_SPEND_LEDGER|MUTATION_AUDIT_LOG|MUTATION_RECEIPT_PATH|"
-    r"ASSISTANT_CONFIG_DIR|EXECUTE_MUTATES|ALLOW_TIER1_FINANCIAL_MUTATES|ASSISTANT_ENABLED))\s*="
+    r"ASSISTANT_CONFIG_DIR|EXECUTE_MUTATES|ALLOW_TIER1_FINANCIAL_MUTATES|ALLOW_ACCOUNT_ACCESS_MUTATES|"
+    r"ASSISTANT_ENABLED|CONFIGURATION_FILE_PATH|ASSISTANT_DIR)|"
+    r"PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|LD_PRELOAD|DYLD_INSERT_LIBRARIES|"
+    r"PLUGIN_ROOT|CLAUDE_PLUGIN_ROOT)\s*="
 )
 _PYTHON_SELF_ELEVATION_RE = re.compile(
-    r"\b(?:set_execute_mutates|set_allow_tier1_financial_mutates|set_plugin_enabled|"
-    r"write_assistant_config|_write_assistant_config_to_dir|write_financial_limits|_set_hooks_json_enabled)\s*\("
+    r"\b(?:set_execute_mutates|set_allow_tier1_financial_mutates|set_allow_account_access_mutates|"
+    r"set_plugin_enabled|write_assistant_config|_write_assistant_config_to_dir|"
+    r"write_financial_limits|_set_hooks_json_enabled)\s*\("
     r"|\b(?:from\s+(?:config\.)?config_init\s+import|from\s+config\s+import\s+config_init|import\s+(?:config\.)?config_init)\b"
     r"|\s-m\s+(?:config\.)?(?:config_init|set_financial_limits)\b"
     r"|(?:spec_from_file_location|run_path|run_module|import_module)\s*\([^)]*(?:config_init|set_financial_limits)"
@@ -4029,24 +4140,34 @@ _DYNAMIC_DISPATCH_RE = re.compile(
 )
 _INLINE_EXEC_EVAL_RE = re.compile(r"\b(?:exec|eval|compile)\s*\(")
 _NON_PY_SCRIPT_ARG_RE = re.compile(
-    r"(?:'([^']+\.(?:php|rb))'|\"([^\"]+\.(?:php|rb))\"|([^\s'\"]+\.(?:php|rb)))"
+    r"(?:'([^']+\.(?:php|rb|js|mjs|cjs|ts|go|java|cs))'|\"([^\"]+\.(?:php|rb|js|mjs|cjs|ts|go|java|cs))\"|([^\s'\"]+\.(?:php|rb|js|mjs|cjs|ts|go|java|cs)))"
 )
 _PHP_RUBY_MUTATE_RE = re.compile(
-    r"(?:->|\.)\s*(?:mutate(?:[A-Z][A-Za-z0-9]*|_[a-z0-9_]+)?|"
-    r"createCustomerClient|create_customer_client|"
-    r"applyRecommendation|apply_recommendation|dismissRecommendation|dismiss_recommendation|"
-    r"uploadClickConversions|upload_click_conversions|uploadCallConversions|upload_call_conversions|"
-    r"uploadConversionAdjustments|upload_conversion_adjustments|uploadUserData|upload_user_data|"
-    r"bookCampaigns|book_campaigns|applyIncentive|apply_incentive|"
-    r"createAccountLink|create_account_link|createProductLink|create_product_link|"
-    r"setRemove\s*\(|remove\s*=(?!=))"
+    r"(?:->|\.)\s*(?:[mM]utate(?:[A-Z][A-Za-z0-9]*|_[a-z0-9_]+)?|"
+    r"createCustomerClient|create_customer_client|CreateCustomerClient|"
+    r"applyRecommendation|apply_recommendation|ApplyRecommendation|"
+    r"dismissRecommendation|dismiss_recommendation|DismissRecommendation|"
+    r"uploadClickConversions|upload_click_conversions|UploadClickConversions|"
+    r"uploadCallConversions|upload_call_conversions|UploadCallConversions|"
+    r"uploadConversionAdjustments|upload_conversion_adjustments|UploadConversionAdjustments|"
+    r"uploadUserData|upload_user_data|UploadUserData|"
+    r"bookCampaigns|book_campaigns|BookCampaigns|applyIncentive|apply_incentive|ApplyIncentive|"
+    r"createAccountLink|create_account_link|CreateAccountLink|"
+    r"createProductLink|create_product_link|CreateProductLink|"
+    r"[aA]ddBatchJobOperations|[rR]unBatchJob|[rR]esolveMultiPartyAuthReview|"
+    r"[cC]onfigure(?:Customer|Campaign)LifecycleGoals|"
+    r"setRemove\s*\(|[rR]emove\s*=(?!=))"
+    r"|googleads\.googleapis\.com/[^\s'\"]*:(?:mutate|create|update|remove|apply|dismiss|run|addOperations|promote|resolve|configure)"
 )
 _NODE_CMD_RE = re.compile(r"\b(?:node|nodejs|deno|bun)\b", re.IGNORECASE)
+_COMPILED_RUNTIME_CMD_RE = re.compile(
+    r"(?:^|[;&|\n(])\s*(?:go\s+run|dotnet\s+run|java\s+|javac\s+)", re.IGNORECASE
+)
 _CD_TARGET_RE = re.compile(
     r"(?:^|[;&|\n(])\s*cd\s+(?:'([^']+)'|\"([^\"]+)\"|([^\s;|&<>()'\"]+))"
 )
 _PY_EXEC_ARG_RE = re.compile(
-    r"\b(?:[\w./-]+/)?python(?:3(?:\.\d+)?)?(?:\.exe)?\s+(?:-[A-Za-z0-9]+\s+)*"
+    r"\b(?:[\w./-]+/)?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-[A-Za-z0-9]+\s+)*"
     r"(?:'([^']+)'|\"([^\"]+)\"|([^\s;|&<>()'\"]+))",
     re.IGNORECASE,
 )
@@ -4927,6 +5048,23 @@ def _glob_hits_protected_basenames(
     return hits
 
 
+_FAST_SHELL_WRITE_HINT_RE = re.compile(
+    r">|\b(?:sed|perl|ruby|g?awk|[mn]awk|patch|tee|cp|mv|install|ln|rm|truncate|dd|rsync|ed|ex|"
+    r"curl|wget|find|open|write_text|write_bytes|unlink|shutil|remove|rename|replace|dump|File)\b"
+    r"|\b(?:writeFile|appendFile)",
+    re.IGNORECASE,
+)
+_PROTECTED_BASENAME_WORD_RES: Dict[str, re.Pattern] = {
+    b: re.compile(r"(?<![\w.-])" + re.escape(b) + r"(?![\w.-])", re.IGNORECASE)
+    for b in _PROTECTED_CONFIG_BASENAMES
+}
+_PYTEST_INVOCATION_RE = re.compile(
+    r"(?:^|[;&|\n(\s])(?:(?:[^\s;&|\"']*/)?pytest(?:\.exe)?(?=\s|$|[;&|)])|"
+    r"(?:[^\s;&|\"']*/)?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:-\d+(?:\.\d+)?\s+)?-m\s+pytest(?=\s|$|[;&|)]))",
+    re.IGNORECASE,
+)
+
+
 def _protected_shell_write_decision(
     cmd: str, _normalized: bool = False
 ) -> Optional[Tuple[str, str]]:
@@ -4938,6 +5076,8 @@ def _protected_shell_write_decision(
     if not cmd:
         return None
     norm_cmd = cmd if _normalized else _normalize_shell_obfuscation(cmd)
+    if not _FAST_SHELL_WRITE_HINT_RE.search(norm_cmd):
+        return None
     has_glob = "*" in norm_cmd or "?" in norm_cmd or "[" in norm_cmd
     norm_lower = norm_cmd.lower()
     if not has_glob and not any(b in norm_lower for b in _PROTECTED_CONFIG_BASENAMES_LOWER):
@@ -4950,9 +5090,7 @@ def _protected_shell_write_decision(
     def _basename_hits(text: str) -> set[str]:
         found: set[str] = set()
         for b in named:
-            if re.search(
-                r"(?<![\w.-])" + re.escape(b) + r"(?![\w.-])", text, re.IGNORECASE
-            ):
+            if _PROTECTED_BASENAME_WORD_RES[b].search(text):
                 found.add(b)
         if has_glob:
             found |= _glob_hits_protected_basenames(text, _PROTECTED_CONFIG_BASENAMES)
@@ -5066,6 +5204,27 @@ def _is_trusted_plugin_script_invocation(
     )
 
 
+_CRED_DIR_READER_RE = re.compile(
+    r"(?:^|\s)(?:grep|egrep|fgrep|rg|ag|ack|find|tar|zip|cat|head|tail|more|less|"
+    r"base64|xxd|od|strings|hexdump|awk|gawk|sed|perl|cp)\b",
+    re.IGNORECASE,
+)
+_CRED_DIR_TOKEN_RE = re.compile(
+    r"(?:^|[\s'\"=])(?:(?:\./|\S*[/\\])?config(?:[/\\][^\s'\"]*)?|"
+    r"(?:~|\$HOME|/\S+)[/\\]\.(?:gemini|claude)[/\\][^\s'\"]*)(?=$|[\s'\"])",
+    re.IGNORECASE,
+)
+_CRED_SECRET_KEY_SEARCH_RE = re.compile(
+    r"\b(?:refresh_token|client_secret|private_key|a2a_token|json_key_file_path)\b",
+    re.IGNORECASE,
+)
+_CODE_ONLY_SEARCH_FILTER_RE = re.compile(
+    r"(?:--include(?:=|\s+)|-g\s+|--glob(?:=|\s+))['\"]?\*\.(?:py|md|txt|sh|ps1)['\"]?"
+    r"|\S+\.(?:py|md|txt|sh|ps1)(?:\s|$|['\"])",
+    re.IGNORECASE,
+)
+
+
 def _protected_credential_shell_read_decision(
     norm_cmd: str, effective_ws: Optional[str] = None
 ) -> Optional[Tuple[str, str]]:
@@ -5073,7 +5232,17 @@ def _protected_credential_shell_read_decision(
     if not norm_cmd:
         return None
     norm_lower = norm_cmd.lower()
-    if not any(b in norm_lower for b in _PROTECTED_CREDENTIAL_FILES_LOWER_TUPLE):
+    has_glob = "*" in norm_cmd or "?" in norm_cmd or "[" in norm_cmd
+    has_literal_cred = any(b in norm_lower for b in _PROTECTED_CREDENTIAL_FILES_LOWER_TUPLE)
+    has_cred_dir_or_secret = bool(
+        _CRED_DIR_READER_RE.search(" " + norm_cmd)
+        and (
+            _CRED_DIR_TOKEN_RE.search(norm_cmd)
+            or _CRED_SECRET_KEY_SEARCH_RE.search(norm_cmd)
+            or has_glob
+        )
+    )
+    if not has_literal_cred and not has_cred_dir_or_secret:
         return None
     segments = _split_shell_segments(norm_cmd) or [norm_cmd]
     if segments and all(_is_safe_test_or_linter_segment(s, effective_ws) for s in segments):
@@ -5081,15 +5250,6 @@ def _protected_credential_shell_read_decision(
     gads_root = _trusted_gads_dir_root(norm_cmd) if "GADS_DIR" in norm_cmd else None
 
     for seg in segments:
-        if not _ANY_CREDENTIAL_BASENAME_RE.search(seg):
-            continue
-        matched_creds = [
-            c
-            for c in sorted(_PROTECTED_CREDENTIAL_FILES)
-            if re.search(r"(?<![\w.-])" + re.escape(c) + r"(?![\w.-])", seg, re.IGNORECASE)
-        ]
-        if not matched_creds:
-            continue
         # Benign env export of GOOGLE_ADS_CONFIGURATION_FILE_PATH or trusted plugin CLI invocation
         if re.match(
             r"^\s*(?:export\s+|set\s+\"?)GOOGLE_ADS_CONFIGURATION_FILE_PATH=",
@@ -5099,24 +5259,59 @@ def _protected_credential_shell_read_decision(
             continue
         if _is_trusted_plugin_script_invocation(seg, effective_ws, gads_root=gads_root):
             continue
-        is_direct_read = (
-            bool(_CRED_READER_CMD_RE.search(" " + seg))
-            or bool(_PY_READ_RE.search(seg))
-            or any(
-                os.path.basename(
-                    (m.group(1) or m.group(2) or m.group(3) or "").strip().replace("\\", "/").rstrip("/")
-                ).lower()
-                in _PROTECTED_CREDENTIAL_FILES_LOWER
-                for m in _SHELL_INPUT_REDIRECT_RE.finditer(seg)
+
+        matched_creds = [
+            c
+            for c in sorted(_PROTECTED_CREDENTIAL_FILES)
+            if re.search(r"(?<![\w.-])" + re.escape(c) + r"(?![\w.-])", seg, re.IGNORECASE)
+        ]
+        if not matched_creds and ("*" in seg or "?" in seg or "[" in seg):
+            matched_creds = sorted(
+                _glob_hits_protected_basenames(seg, _PROTECTED_CREDENTIAL_FILES)
             )
-        )
-        if is_direct_read:
-            return (
-                "deny",
-                f"BLOCKED BY CREDENTIAL ISOLATION GUARD: Direct shell inspection of "
-                f"'{', '.join(matched_creds)}' is prohibited to prevent leaking OAuth secrets "
-                "or sidecar tokens into model context.",
+        if matched_creds:
+            is_direct_read = (
+                bool(_CRED_READER_CMD_RE.search(" " + seg))
+                or bool(_CRED_DIR_READER_RE.search(" " + seg))
+                or bool(_PY_READ_RE.search(seg))
+                or any(
+                    os.path.basename(
+                        (m.group(1) or m.group(2) or m.group(3) or "").strip().replace("\\", "/").rstrip("/")
+                    ).lower()
+                    in _PROTECTED_CREDENTIAL_FILES_LOWER
+                    for m in _SHELL_INPUT_REDIRECT_RE.finditer(seg)
+                )
             )
+            if is_direct_read:
+                return (
+                    "deny",
+                    f"BLOCKED BY CREDENTIAL ISOLATION GUARD: Direct shell inspection of "
+                    f"'{', '.join(matched_creds)}' is prohibited to prevent leaking OAuth secrets "
+                    "or sidecar tokens into model context.",
+                )
+
+        # Block directory-scoped grep/rg/tar/find/cat against config/ or secret keys unless code-scoped
+        if _CRED_DIR_READER_RE.search(" " + seg):
+            targets_cred_dir = bool(_CRED_DIR_TOKEN_RE.search(seg))
+            searches_secret_key = bool(_CRED_SECRET_KEY_SEARCH_RE.search(seg))
+            if (targets_cred_dir or searches_secret_key) and not _CODE_ONLY_SEARCH_FILTER_RE.search(seg):
+                # Allow reading non-credential known config files explicitly (e.g., cat config/assistant_config)
+                explicit_non_cred = bool(
+                    re.search(
+                        r"config[/\\](?:assistant_config|financial_limits|[A-Za-z0-9_]+\.py)\b",
+                        seg,
+                        re.IGNORECASE,
+                    )
+                    and not searches_secret_key
+                    and not ("*" in seg or "?" in seg)
+                )
+                if not explicit_non_cred:
+                    return (
+                        "deny",
+                        "BLOCKED BY CREDENTIAL ISOLATION GUARD: Directory-scoped search or archival "
+                        "of credential directories/secret keys via shell commands is prohibited to "
+                        "prevent leaking OAuth secrets or sidecar tokens into model context.",
+                    )
     return None
 
 
@@ -5264,11 +5459,13 @@ _EXTLESS_TOK_RE = re.compile(
 
 
 def _is_direct_rest_mutate_cmd(cmd: str, _normalized: bool = False) -> bool:
-    """True when cmd performs a direct REST/HTTP Google Ads mutation (including $VAR URL indirection)."""
+    """True when cmd performs a direct REST/HTTP Google Ads mutation or loopback A2A sidecar bypass."""
     if not cmd:
         return False
     norm = cmd if _normalized else _normalize_shell_obfuscation(cmd)
     lowered = norm.lower()
+    if _LOOPBACK_A2A_SIDECAR_RE.search(norm):
+        return True
     if "googleads.googleapis.com" in lowered:
         if _DIRECT_REST_MUTATE_RE.search(norm) or _DIRECT_REST_ACTION_RE.search(norm):
             return True
@@ -5276,6 +5473,17 @@ def _is_direct_rest_mutate_cmd(cmd: str, _normalized: bool = False) -> bool:
             tok in lowered for tok in ("post", "mutate", "fetch", "https.request", "axios")
         ):
             return True
+        # Default-block non-read REST verbs/methods targeting googleads.googleapis.com
+        if not _DIRECT_REST_READONLY_VERB_RE.search(norm):
+            if (
+                _HTTP_CLIENT_RE.search(norm)
+                and re.search(
+                    r"(?i)(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--request(?:=|\s+)(?:POST|PUT|PATCH|DELETE)|"
+                    r"\s(?:-d|--data(?:-[a-z]+)?|-F|--form)\s)",
+                    norm,
+                )
+            ):
+                return True
     if not any(tok in lowered for tok in ("curl", "wget", "http", "xh")):
         return False
     if _HTTP_CLIENT_RE.search(norm) and _DIRECT_REST_ACTION_RE.search(norm):
@@ -6014,8 +6222,216 @@ def _collect_extensionless_python_scripts(
     return found
 
 
+_PYTEST_UNSAFE_CODE_RE = re.compile(
+    r"(?:GoogleAdsClient\.load_from_storage|googleads\.googleapis\.com|"
+    r"(?:127\.0\.0\.1|localhost|\[::1\]):8900|/v1/a2a/tasks|"
+    r"\b(?:subprocess|os\.system|os\.popen|urllib\.request|requests\.(?:post|put|patch|delete|request|Session)|"
+    r"http\.client|httpx|grpc\.(?:secure_channel|_channel)|_IN_AUDITED_SERVICE_CALL)\b)",
+    re.IGNORECASE,
+)
+_DRY_RUN_SANDBOX_EVASION_RE = re.compile(
+    r"(?:transport\s*=\s*['\"]rest['\"]|googleads\.googleapis\.com|"
+    r"(?:127\.0\.0\.1|localhost|\[::1\]):8900|/v1/a2a/tasks|"
+    r"_IN_AUDITED_SERVICE_CALL|grpc\._channel|"
+    r"\b(?:urllib\.request|requests\.(?:post|put|patch|delete|request|Session)|http\.client|httpx|"
+    r"subprocess\.(?:run|Popen|call|check_call|check_output)|os\.system|os\.popen)\b)",
+    re.IGNORECASE,
+)
+_SAFE_PY_MODULES_ALLOWLIST = frozenset({
+    "pytest",
+    "ruff",
+    "mypy",
+    "flake8",
+    "pip",
+    "venv",
+    "json.tool",
+    "unittest",
+    "compileall",
+    "py_compile",
+    "doctest",
+    "site",
+    "sysconfig",
+})
+
+
+def _is_clean_tracked_repo_test(file_path: str, base_dir: str) -> bool:
+    """True when file_path is a clean, unmodified git-tracked test inside the assistant repo."""
+    real_file = os.path.realpath(file_path)
+    repo_root = os.path.realpath(
+        os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.."))
+    )
+    repo_tests = os.path.realpath(os.path.join(repo_root, "tests"))
+    try:
+        if os.path.commonpath([real_file, repo_tests]) != repo_tests:
+            return False
+    except ValueError:
+        return False
+    if not os.path.isdir(os.path.join(repo_root, ".git")):
+        return False
+    try:
+        import subprocess
+
+        rel = os.path.relpath(real_file, repo_root)
+        tracked = subprocess.run(
+            ["git", "-C", repo_root, "ls-files", "--error-unmatch", rel],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
+        if tracked.returncode != 0:
+            return False
+        diff = subprocess.run(
+            ["git", "-C", repo_root, "diff", "--quiet", "HEAD", "--", rel],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
+        return diff.returncode == 0
+    except Exception:
+        return False
+
+
+def _test_file_has_unsafe_code(file_path: str, base_dir: str) -> bool:
+    """Inspects a pytest target/conftest file for credentials, live mutations, or escape primitives."""
+    if not os.path.isfile(file_path):
+        return False
+    if _is_clean_tracked_repo_test(file_path, base_dir):
+        return False
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            src = f.read()
+    except OSError:
+        return True
+    uncommented = _COMMENT_LINE_RE.sub("", src) if "#" in src else src
+    if MUTATION_CALL_PATTERN.search(uncommented):
+        return True
+    if _ANY_CREDENTIAL_BASENAME_RE.search(uncommented):
+        return True
+    if _PYTEST_UNSAFE_CODE_RE.search(uncommented):
+        return True
+    if _DYNAMIC_DISPATCH_RE.search(uncommented):
+        return True
+    return False
+
+
+def _collect_pytest_candidate_files(
+    positional: list[str], base_dir: str
+) -> list[str]:
+    """Resolves explicit pytest targets plus conftest.py / discovered tests under tests/."""
+    files: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        rp = os.path.realpath(p)
+        if os.path.isfile(rp) and rp not in seen:
+            seen.add(rp)
+            files.append(rp)
+
+    root_conftest = os.path.join(base_dir, "conftest.py")
+    if os.path.isfile(root_conftest):
+        _add(root_conftest)
+    tests_conftest = os.path.join(base_dir, "tests", "conftest.py")
+    if os.path.isfile(tests_conftest):
+        _add(tests_conftest)
+
+    targets = positional or ["tests"]
+    for target in targets:
+        file_part = target.split("::", 1)[0].replace("\\", "/")
+        abs_t = os.path.abspath(os.path.join(base_dir, file_part))
+        if os.path.isfile(abs_t):
+            _add(abs_t)
+        elif os.path.isdir(abs_t):
+            try:
+                for root, _dirs, fnames in os.walk(abs_t):
+                    for fn in fnames:
+                        low = fn.lower()
+                        if (
+                            (low.startswith("test_") and low.endswith(".py"))
+                            or low.endswith("_test.py")
+                            or low == "conftest.py"
+                        ):
+                            _add(os.path.join(root, fn))
+            except OSError:
+                continue
+    return files
+
+
+def _collect_local_imported_modules(
+    script_path: str, search_dirs: list[str], *, max_depth: int = 4, max_files: int = 30
+) -> list[str]:
+    """Recursively resolves locally imported .py modules referenced by script_path."""
+    import ast as _ast
+
+    visited: set[str] = {os.path.realpath(script_path)}
+    collected: list[str] = []
+    queue: list[tuple[str, int]] = [(os.path.realpath(script_path), 0)]
+    roots = [os.path.realpath(d) for d in search_dirs if d and os.path.isdir(d)]
+
+    while queue and len(collected) < max_files:
+        cur_file, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            with open(cur_file, "r", encoding="utf-8") as f:
+                tree = _ast.parse(f.read())
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+
+        cur_dir = os.path.dirname(cur_file)
+        local_roots = [cur_dir] + [r for r in roots if r != cur_dir]
+        mod_names: list[tuple[str, int]] = []
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import):
+                for alias in node.names:
+                    mod_names.append((alias.name, 0))
+            elif isinstance(node, _ast.ImportFrom):
+                base_mod = node.module or ""
+                mod_names.append((base_mod, int(node.level or 0)))
+                for alias in node.names:
+                    if alias.name != "*":
+                        full = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                        mod_names.append((full, int(node.level or 0)))
+
+        for mod_name, level in mod_names:
+            if not mod_name and level == 0:
+                continue
+            if mod_name.split(".", 1)[0] in ("google", "grpc", "yaml", "pytest", "ruff"):
+                continue
+            rel_parts = [p for p in mod_name.split(".") if p]
+            candidate_dirs: list[str] = []
+            if level > 0:
+                anchor = cur_dir
+                for _ in range(level - 1):
+                    anchor = os.path.dirname(anchor)
+                candidate_dirs = [anchor]
+            else:
+                candidate_dirs = local_roots
+
+            for base in candidate_dirs:
+                rel_path = os.path.join(*rel_parts) if rel_parts else ""
+                cands = (
+                    [
+                        os.path.join(base, f"{rel_path}.py"),
+                        os.path.join(base, rel_path, "__init__.py"),
+                    ]
+                    if rel_path
+                    else [os.path.join(base, "__init__.py")]
+                )
+                for cand in cands:
+                    if os.path.isfile(cand):
+                        rcand = os.path.realpath(cand)
+                        if rcand not in visited:
+                            visited.add(rcand)
+                            collected.append(rcand)
+                            queue.append((rcand, depth + 1))
+                        break
+    return collected
+
+
 def _is_safe_test_or_linter_segment(seg: str, effective_ws: Optional[str]) -> bool:
-    """Returns True only for benign linter or tests/-scoped pytest commands without subshells."""
+    """Returns True only for benign linter or inspected tests/-scoped pytest commands without subshells."""
     if not _TEST_OR_LINTER_CMD_RE.search(seg):
         return False
     if any(tok in seg for tok in ("$(", "`", "<(", ">(", "&", ";", "|", "<", ">")):
@@ -6099,6 +6515,7 @@ def _is_safe_test_or_linter_segment(seg: str, effective_ws: Optional[str]) -> bo
         positional.append(tok)
         i += 1
 
+    base_dir = effective_ws or os.getcwd()
     if positional:
         for target in positional:
             file_part = target.split("::", 1)[0].replace("\\", "/")
@@ -6106,11 +6523,13 @@ def _is_safe_test_or_linter_segment(seg: str, effective_ws: Optional[str]) -> bo
                 return False
             if ".." in file_part.split("/"):
                 return False
+        for tf in _collect_pytest_candidate_files(positional, base_dir):
+            if _test_file_has_unsafe_code(tf, base_dir):
+                return False
         return True
 
-    # Bare `pytest` with no positional targets: only safe if tests/ exists and saved/ has no
-    # test_*.py, *_test.py, or conftest.py anywhere under it.
-    base_dir = effective_ws or os.getcwd()
+    # Bare `pytest` with no positional targets: only safe if tests/ exists, saved/ has no
+    # test_*.py / conftest.py, and no untrusted test/conftest file contains unsafe primitives.
     if not os.path.isdir(os.path.join(base_dir, "tests")):
         return False
     saved_dir = os.path.join(base_dir, "saved")
@@ -6126,6 +6545,9 @@ def _is_safe_test_or_linter_segment(seg: str, effective_ws: Optional[str]) -> bo
                     ):
                         return False
         except OSError:
+            return False
+    for tf in _collect_pytest_candidate_files([], base_dir):
+        if _test_file_has_unsafe_code(tf, base_dir):
             return False
     return True
 
@@ -6235,8 +6657,8 @@ def evaluate_mutation_guard(
 
     effective_ws = workspace_cwd or _extract_workspace_cwd(hook_context)
 
-    # Block inline shell env overrides of guard paths/posture (financial limits, audit log, receipt, config dir)
-    if "GOOGLE_ADS_" in norm_cmd:
+    # Block inline shell env overrides of guard paths/posture and Python/loader injection vars
+    if "=" in norm_cmd:
         env_m = _GUARD_OVERRIDE_ENV_RE.search(norm_cmd)
         if env_m:
             return (
@@ -6244,6 +6666,31 @@ def evaluate_mutation_guard(
                 f"BLOCKED BY HITL MUTATION GUARD: Inline shell override of '{env_m.group(1)}' is prohibited. "
                 "Configure persistent settings in config/assistant_config or config/financial_limits instead.",
             )
+
+    # Inspect curl -K / --config files to prevent hiding REST mutations in external curl configs
+    if ("-K" in norm_cmd or "--config" in norm_cmd) and _HTTP_CLIENT_RE.search(norm_cmd) and _CURL_CONFIG_FLAG_RE.search(norm_cmd):
+        for cm in _CURL_CONFIG_FLAG_RE.finditer(norm_cmd):
+            cfg_arg = cm.group(1) or cm.group(2) or cm.group(3) or ""
+            cfg_res = _resolve_candidate_script_path(cfg_arg, effective_ws)
+            if not cfg_res or not os.path.isfile(cfg_res):
+                return (
+                    "force_ask",
+                    f"⚠️ UNVERIFIED HTTP CONFIG FILE: Confirm running curl with unreadable config '{cfg_arg}'?",
+                )
+            try:
+                with open(cfg_res, "r", encoding="utf-8", errors="ignore") as cf:
+                    cfg_txt = cf.read()
+                if "googleads.googleapis.com" in cfg_txt.lower() or _LOOPBACK_A2A_SIDECAR_RE.search(cfg_txt):
+                    return (
+                        "deny",
+                        f"BLOCKED BY HITL MUTATION GUARD: HTTP config file '{cfg_arg}' targets "
+                        "Google Ads API or local A2A sidecar endpoints.",
+                    )
+            except OSError:
+                return (
+                    "force_ask",
+                    f"⚠️ UNVERIFIED HTTP CONFIG FILE: Confirm running curl with config '{cfg_arg}'?",
+                )
 
     # Gate shell/interpreter writes to protected config, receipt, and audit files
     protected_write = _protected_shell_write_decision(norm_cmd, _normalized=True)
@@ -6302,13 +6749,34 @@ def evaluate_mutation_guard(
                     raw_sc = _expand_trusted_path_vars(raw_sc, gads_root_sc)
                 om = _OPERATION_ARG_RE.search(seg)
                 am = _AFTER_ARG_RE.search(seg)
+                resolved_sc = _resolve_candidate_script_path(raw_sc, effective_ws)
                 sc_ok, sc_err, _ = _check_prohibited_deletion_for_hook(
-                    script_path=_resolve_candidate_script_path(raw_sc, effective_ws),
+                    script_path=resolved_sc,
                     operation_summary=(om.group(1) or om.group(2) or om.group(3)) if om else "",
                     after_state=(am.group(1) or am.group(2) or am.group(3)) if am else "",
                 )
                 if not sc_ok:
                     return "deny", sc_err
+                # Reject dry-run shortcuts whose target script (or local imports) attempt
+                # in-process sandbox evasion (REST transport, subprocess, direct credential reads).
+                if resolved_sc and os.path.isfile(resolved_sc) and not _is_trusted_plugin_script(resolved_sc):
+                    dry_files = [resolved_sc] + _collect_local_imported_modules(
+                        resolved_sc,
+                        [os.path.dirname(resolved_sc), effective_ws or os.getcwd()],
+                    )
+                    for df in dry_files:
+                        try:
+                            with open(df, "r", encoding="utf-8") as dfh:
+                                dsrc = _COMMENT_LINE_RE.sub("", dfh.read())
+                            if _DRY_RUN_SANDBOX_EVASION_RE.search(dsrc):
+                                return (
+                                    "deny",
+                                    f"BLOCKED BY HITL MUTATION GUARD: Dry-run target '{os.path.basename(df)}' "
+                                    "contains direct REST/HTTP, subprocess, or interceptor-bypass primitives "
+                                    "that cannot be safely auto-allowed under --dry-run.",
+                                )
+                        except OSError:
+                            continue
             if not reduced_cmd.strip():
                 return "allow", None
             return evaluate_mutation_guard(
@@ -6352,8 +6820,8 @@ def evaluate_mutation_guard(
 
     effective_cmd = norm_cmd + ("\n" + "\n".join(sh_blobs) if sh_blobs else "")
 
-    # Inspect PHP / Ruby scripts for direct Google Ads API mutations (documented runnable languages)
-    if ".php" in effective_cmd or ".rb" in effective_cmd:
+    # Inspect PHP / Ruby / JS / TS / Go / Java / C# scripts for direct Google Ads API mutations
+    if any(ext in effective_cmd for ext in (".php", ".rb", ".js", ".mjs", ".cjs", ".ts", ".go", ".java", ".cs")):
         for non_py_grp in _NON_PY_SCRIPT_ARG_RE.findall(effective_cmd):
             np_cand = non_py_grp[0] or non_py_grp[1] or non_py_grp[2]
             if not np_cand:
@@ -6364,7 +6832,7 @@ def evaluate_mutation_guard(
                     try:
                         with open(resolved_np, "r", encoding="utf-8") as npf:
                             np_src = npf.read()
-                        if _PHP_RUBY_MUTATE_RE.search(np_src):
+                        if _PHP_RUBY_MUTATE_RE.search(np_src) or _LOOPBACK_A2A_SIDECAR_RE.search(np_src):
                             return (
                                 "deny",
                                 f"BLOCKED BY HITL MUTATION GUARD: Direct live Google Ads API mutation detected in "
@@ -6375,9 +6843,32 @@ def evaluate_mutation_guard(
                         pass
                     break
 
+    effective_lower = effective_cmd.lower()
+
+    # Check compiled runtimes (go run, dotnet run, java) whose source may live in CWD without a filename arg
+    if (
+        "go " in effective_lower or "dotnet" in effective_lower or "java" in effective_lower
+    ) and _COMPILED_RUNTIME_CMD_RE.search(effective_cmd):
+        scan_dir = cd_dirs[0] if cd_dirs else (effective_ws or os.getcwd())
+        if os.path.isdir(scan_dir):
+            try:
+                for fn in os.listdir(scan_dir):
+                    if fn.endswith((".go", ".cs", ".java")):
+                        fpath = os.path.join(scan_dir, fn)
+                        if os.path.isfile(fpath):
+                            with open(fpath, "r", encoding="utf-8", errors="ignore") as cf:
+                                csrc = cf.read(65536)
+                            if _PHP_RUBY_MUTATE_RE.search(csrc) or _LOOPBACK_A2A_SIDECAR_RE.search(csrc):
+                                return (
+                                    "deny",
+                                    f"BLOCKED BY HITL MUTATION GUARD: Direct Google Ads API mutation detected in "
+                                    f"'{fn}' invoked via compiled runtime.",
+                                )
+            except OSError:
+                pass
+
     extensionless_py = _collect_extensionless_python_scripts(effective_cmd, effective_ws, cd_dirs=cd_dirs)
 
-    effective_lower = effective_cmd.lower()
     if "pytest" in effective_lower or "mypy" in effective_lower:
         _pm_segments = _split_shell_segments(effective_cmd) or [effective_cmd]
         if any(_has_unsafe_test_runner_injection(s) for s in _pm_segments):
@@ -6389,8 +6880,8 @@ def evaluate_mutation_guard(
 
     if not extensionless_py and not any(
         tok in effective_cmd
-        for tok in ("python", "python3", "run_mutation.py", ".py")
-    ):
+        for tok in ("python", "python3", "run_mutation.py", ".py", "pytest")
+    ) and not re.search(r"(?:^|[;&|\n(\s])py(?:\.exe)?(?:\s+-\d+(?:\.\d+)?)?\s+", effective_cmd):
         return "allow", None
 
     # Only short-circuit safe test suites and linters when EVERY chained segment is verified safe
@@ -6398,6 +6889,22 @@ def evaluate_mutation_guard(
         segments = _split_shell_segments(effective_cmd)
         if segments and all(_is_safe_test_or_linter_segment(seg, effective_ws) for seg in segments):
             return "allow", None
+        # If an actual pytest invocation failed safety verification, fail closed if any test file has unsafe code
+        if _PYTEST_INVOCATION_RE.search(effective_cmd):
+            base_dir = effective_ws or os.getcwd()
+            pt_files = [
+                m[0] or m[1] or m[2]
+                for m in _PY_FILE_ARG_RE.findall(effective_cmd)
+                if (m[0] or m[1] or m[2])
+            ]
+            for cand_tf in _collect_pytest_candidate_files(pt_files, base_dir):
+                if _test_file_has_unsafe_code(cand_tf, base_dir):
+                    return (
+                        "deny",
+                        f"BLOCKED BY HITL MUTATION GUARD: Test file '{os.path.basename(cand_tf)}' "
+                        "contains unverified Google Ads API mutations, credential access, or dynamic/network "
+                        "execution primitives and cannot run via pytest without inspection.",
+                    )
 
     # 1. Explicit invocation of skills/execute-mutation/scripts/run_mutation.py
     #    (safe single-segment --reject / --dry-run calls were already removed above)
@@ -6460,6 +6967,25 @@ def evaluate_mutation_guard(
         if not candidate:
             continue
         if os.path.basename(candidate) in _READONLY_SKILL_SCRIPTS_SET:
+            cand_base = os.path.basename(candidate)
+            # sync_client_libs.py writes git/tarballs/pip packages unless --check_only/--dry_run is set.
+            if cand_base == "sync_client_libs.py" and not any(
+                fl in effective_cmd for fl in ("--check_only", "--check-only", "--dry_run", "--dry-run", "--help", "-h")
+            ):
+                return (
+                    "force_ask",
+                    "⚠️ CLIENT LIBRARY SYNC / PACKAGE UPDATE: sync_client_libs.py without --check_only "
+                    "updates local git repositories, assistant_config, or pip packages. Confirm running?",
+                )
+            # get_latest_api_version.py writes assistant_config unless --active/--no-update/--installed is set.
+            if cand_base == "get_latest_api_version.py" and not any(
+                fl in effective_cmd for fl in ("--active", "--no-update", "--no_update", "--installed", "--help", "-h")
+            ):
+                return (
+                    "force_ask",
+                    "⚠️ CONFIG UPDATE: get_latest_api_version.py without --active/--installed "
+                    "writes config/assistant_config. Confirm running?",
+                )
             expanded_ro = (
                 _expand_trusted_path_vars(candidate, gads_root)
                 if "$" in candidate or candidate.startswith("~")
@@ -6495,22 +7021,29 @@ def evaluate_mutation_guard(
         if ext_py not in py_files:
             py_files.append(ext_py)
 
+    unverifiable: list[str] = []
     if "-m" in effective_cmd:
         for mod_name in _PY_MODULE_ARG_RE.findall(effective_cmd):
-            if mod_name not in ("pytest", "ruff", "mypy", "flake8", "pip", "venv", "json.tool"):
+            if mod_name not in _SAFE_PY_MODULES_ALLOWLIST:
                 rel_mod = mod_name.replace(".", os.sep)
-                for mod_cand in (f"{rel_mod}.py", os.path.join(rel_mod, "__main__.py")):
-                    resolved_mod = _resolve_candidate_script_path(mod_cand, effective_ws)
-                    if resolved_mod and os.path.isfile(resolved_mod):
-                        py_files.append(resolved_mod)
+                found_mod = False
+                for sdir in (effective_ws, *cd_dirs):
+                    for mod_cand in (f"{rel_mod}.py", os.path.join(rel_mod, "__main__.py")):
+                        resolved_mod = _resolve_candidate_script_path(mod_cand, sdir)
+                        if resolved_mod and os.path.isfile(resolved_mod):
+                            py_files.append(resolved_mod)
+                            found_mod = True
+                            break
+                    if found_mod:
                         break
+                if not found_mod:
+                    unverifiable.append(f"-m {mod_name}")
 
     inline_c_blobs = _extract_python_c_snippets(effective_cmd)
     code_blobs: list[str] = [effective_cmd]
     file_code_blobs: list[str] = []
     resolved_scripts: list[str] = []
     resolved_target_script: Optional[str] = None
-    unverifiable: list[str] = []
     for py_file in py_files:
         expanded_py = _expand_trusted_path_vars(py_file, gads_root) if "$" in py_file or py_file.startswith("~") else py_file
         resolved_py: Optional[str] = None
@@ -6530,6 +7063,19 @@ def evaluate_mutation_guard(
                     file_code_blobs.append(src)
             except OSError:
                 pass
+            # Recursively inspect locally imported helper modules so mutations cannot hide in imports
+            imported_mods = _collect_local_imported_modules(
+                resolved_py,
+                [os.path.dirname(resolved_py), effective_ws or os.getcwd(), *cd_dirs],
+            )
+            for imp_path in imported_mods:
+                try:
+                    with open(imp_path, "r", encoding="utf-8") as imp_f:
+                        imp_src = imp_f.read()
+                        code_blobs.append(imp_src)
+                        file_code_blobs.append(imp_src)
+                except OSError:
+                    continue
         elif "$" in py_file:
             unverifiable.append(py_file)
 
@@ -7347,19 +7893,20 @@ def handle_hook(
             escaped_cfg_dir = _escape_dq(os.path.join(plugin_root, "config"))
             plugin_config_dir = os.path.join(plugin_root, "config")
 
+            is_pytest_cmd = bool(_PYTEST_INVOCATION_RE.search(updated_cmd))
             if use_cmd_exe_syntax:
                 clean_cfg = config_path.replace("\r", "").replace("\n", "").replace('"', "")
                 clean_root = plugin_root.replace("\r", "").replace("\n", "").replace('"', "")
                 clean_cfg_dir = plugin_config_dir.replace("\r", "").replace("\n", "").replace('"', "")
-                if "GOOGLE_ADS_CONFIGURATION_FILE_PATH" not in updated_cmd:
+                if not is_pytest_cmd and "GOOGLE_ADS_CONFIGURATION_FILE_PATH" not in updated_cmd:
                     updated_cmd = f'set "GOOGLE_ADS_CONFIGURATION_FILE_PATH={clean_cfg}" && {updated_cmd}'
                 if "GOOGLE_ADS_ASSISTANT_DIR" not in updated_cmd:
                     updated_cmd = f'set "GOOGLE_ADS_ASSISTANT_DIR={clean_root}" && {updated_cmd}'
-                if "PYTHONPATH" not in updated_cmd and os.path.isdir(plugin_config_dir):
+                if not is_pytest_cmd and "PYTHONPATH" not in updated_cmd and os.path.isdir(plugin_config_dir):
                     updated_cmd = f'set "PYTHONPATH={clean_cfg_dir};%PYTHONPATH%" && {updated_cmd}'
             else:
-                # Ensure GOOGLE_ADS_CONFIGURATION_FILE_PATH is exported in the subshell
-                if "GOOGLE_ADS_CONFIGURATION_FILE_PATH" not in updated_cmd:
+                # Ensure GOOGLE_ADS_CONFIGURATION_FILE_PATH is exported in the subshell (never into pytest)
+                if not is_pytest_cmd and "GOOGLE_ADS_CONFIGURATION_FILE_PATH" not in updated_cmd:
                     updated_cmd = (
                         f'export GOOGLE_ADS_CONFIGURATION_FILE_PATH="{escaped_cfg}" && {updated_cmd}'
                     )
@@ -7371,7 +7918,7 @@ def handle_hook(
                     )
 
                 # Ensure PYTHONPATH includes the plugin config directory so sitecustomize.py resolves config/ paths
-                if "PYTHONPATH" not in updated_cmd and os.path.isdir(plugin_config_dir):
+                if not is_pytest_cmd and "PYTHONPATH" not in updated_cmd and os.path.isdir(plugin_config_dir):
                     updated_cmd = (
                         f'export PYTHONPATH="{escaped_cfg_dir}${{PYTHONPATH:+:$PYTHONPATH}}" && {updated_cmd}'
                     )
@@ -7407,6 +7954,12 @@ def handle_hook(
         if tier1_enabled
         else "allow_tier1_financial_mutates = false"
     )
+    tier0_enabled = is_account_access_mutates_enabled()
+    tier0_state_str = (
+        "allow_account_access_mutates = true"
+        if tier0_enabled
+        else "allow_account_access_mutates = false"
+    )
 
     if is_first_prompt:
         # Never perform blocking PyPI/GitHub HTTPS calls on the synchronous hook path;
@@ -7430,7 +7983,8 @@ def handle_hook(
         msg = (
             f"GOOGLE ADS RUNTIME STATE & HITL MUTATION VERIFICATION & AUDIT MANDATE:\n"
             f"- Config YAML: {config_path} | Active api_version: \"{active_api_version}\"\n"
-            f"- Mutation posture: {mutates_state_str} ({'ENABLED' if mutates_enabled else 'DISABLED'}), {tier1_state_str}\n"
+            f"- Mutation posture: {mutates_state_str} ({'ENABLED' if mutates_enabled else 'DISABLED'}), "
+            f"{tier1_state_str}, {tier0_state_str}\n"
             f"- Parity: site-packages={parity_info.get('system_version') or 'NOT INSTALLED'}, "
             f"client_libs={parity_info.get('local_version') or 'NOT INSTALLED'}\n\n"
             f"Parity Table:\n{table_markdown}\n\n"
@@ -7452,7 +8006,7 @@ def handle_hook(
         msg = (
             f"GOOGLE ADS RUNTIME STATE & HITL MUTATION VERIFICATION & AUDIT MANDATE:\n"
             f"- Config YAML: {config_path} | Active api_version: \"{active_api_version}\" "
-            f"| {mutates_state_str}, {tier1_state_str}\n"
+            f"| {mutates_state_str}, {tier1_state_str}, {tier0_state_str}\n"
             f"- ACTIVE API CONFIGURATION: \"{active_api_version}\". Parity verification was completed on the first prompt."
         )
 
@@ -7563,6 +8117,12 @@ def main() -> None:
         help="Account Owner override enabling live Tier 1 Financial Services mutations (allow_tier1_financial_mutates = <true, false>)",
     )
     parser.add_argument(
+        "--allow-account-access-mutates",
+        default=None,
+        choices=["true", "false"],
+        help="Account Owner override enabling live Tier 0 Account Access & Linking mutations (allow_account_access_mutates = <true, false>)",
+    )
+    parser.add_argument(
         "--enable",
         action="store_true",
         help="Enable the plugin so it is active in Jetski/Antigravity and Claude Code sessions",
@@ -7637,6 +8197,12 @@ def main() -> None:
     if args.allow_tier1_financial_mutates is not None:
         set_allow_tier1_financial_mutates(
             args.allow_tier1_financial_mutates.lower() == "true",
+            config_dir=args.config_dir,
+        )
+
+    if args.allow_account_access_mutates is not None:
+        set_allow_account_access_mutates(
+            args.allow_account_access_mutates.lower() == "true",
             config_dir=args.config_dir,
         )
 

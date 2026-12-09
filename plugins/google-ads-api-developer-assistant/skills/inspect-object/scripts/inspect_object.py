@@ -304,37 +304,57 @@ def get_available_types(api_version: str) -> dict[str, str]:
         return dict(_AVAILABLE_TYPES_CACHE[cache_key])
 
     temp_dir = tempfile.gettempdir()
-    is_shared_tmp = os.path.normpath(temp_dir) in (
-        "/tmp",
-        "/var/tmp",
-        "/usr/tmp",
-    )
-    if not is_shared_tmp:
+    is_shared_tmp = False
+    if sys.platform != "win32":
         try:
-            is_shared_tmp = bool(os.stat(temp_dir).st_mode & 0o1000)
+            st_tmp = os.stat(temp_dir)
+            is_shared_tmp = bool(st_tmp.st_mode & 0o1002)
         except OSError:
             is_shared_tmp = True
-    uid_suffix = (
-        f"_{os.getuid()}" if (is_shared_tmp and hasattr(os, "getuid")) else ""
-    )
+    if is_shared_tmp:
+        cache_base = os.environ.get("XDG_CACHE_HOME", "").strip()
+        if not cache_base:
+            home_dir = os.path.expanduser("~")
+            cache_base = (
+                os.path.join(home_dir, ".cache")
+                if home_dir and os.path.isdir(home_dir)
+                else temp_dir
+            )
+        private_cache_dir = os.path.join(cache_base, "google-ads-assistant")
+        try:
+            os.makedirs(private_cache_dir, mode=0o700, exist_ok=True)
+            os.chmod(private_cache_dir, 0o700)
+            cache_dir = private_cache_dir
+        except OSError:
+            cache_dir = temp_dir
+        uid_suffix = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+    else:
+        cache_dir = temp_dir
+        uid_suffix = ""
     disk_cache_path = os.path.join(
-        temp_dir, f"gads_assistant_types_{version_clean}{uid_suffix}.json"
+        cache_dir, f"gads_assistant_types_{version_clean}{uid_suffix}.json"
     )
     if os.path.isfile(disk_cache_path) and not os.path.islink(disk_cache_path):
         try:
-            with open(disk_cache_path, "r", encoding="utf-8") as cf:
-                cached_payload = json.load(cf)
-            if (
-                isinstance(cached_payload, dict)
-                and cached_payload.get("v_dir") == v_dir
-                and cached_payload.get("mtime") == dir_mtime
-                and isinstance(cached_payload.get("types"), dict)
-                and cached_payload["types"]
-            ):
-                sample_file = next(iter(cached_payload["types"].values()))
-                if os.path.isfile(sample_file):
-                    _AVAILABLE_TYPES_CACHE[cache_key] = cached_payload["types"]
-                    return dict(cached_payload["types"])
+            cache_safe = True
+            if sys.platform != "win32" and hasattr(os, "getuid"):
+                st = os.lstat(disk_cache_path)
+                if st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+                    cache_safe = False
+            if cache_safe:
+                with open(disk_cache_path, "r", encoding="utf-8") as cf:
+                    cached_payload = json.load(cf)
+                if (
+                    isinstance(cached_payload, dict)
+                    and cached_payload.get("v_dir") == v_dir
+                    and cached_payload.get("mtime") == dir_mtime
+                    and isinstance(cached_payload.get("types"), dict)
+                    and cached_payload["types"]
+                ):
+                    sample_file = next(iter(cached_payload["types"].values()))
+                    if os.path.isfile(sample_file):
+                        _AVAILABLE_TYPES_CACHE[cache_key] = cached_payload["types"]
+                        return dict(cached_payload["types"])
         except _JSON_CACHE_ERRORS:
             pass
 

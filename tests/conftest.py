@@ -114,6 +114,20 @@ def pytest_configure(config: pytest.Config) -> None:
     _COVERAGE_ACTIVE = _STOP_INPROC is not None
 
 
+@pytest.fixture(autouse=True)
+def _reset_session_financial_spend_ledger() -> None:
+    """Clears the session-isolated financial spend ledger before each test."""
+    if _SESSION_ISOLATION_DIR:
+        ledger_path = os.path.join(
+            _SESSION_ISOLATION_DIR, "saved", "logs", "financial_spend_ledger.jsonl"
+        )
+        if os.path.isfile(ledger_path):
+            try:
+                os.remove(ledger_path)
+            except OSError:
+                pass
+
+
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:

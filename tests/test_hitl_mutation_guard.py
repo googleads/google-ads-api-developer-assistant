@@ -1852,18 +1852,45 @@ def test_security_hardening_direct_script_spoofing_executable_and_sidecar(
     # Script path must reside under saved/code/ for PREPARE_MUTATION / EXECUTE_MUTATION
     saved_code_dir = tmp_path / "saved" / "code"
     saved_code_dir.mkdir(parents=True, exist_ok=True)
-    sidecar_script = saved_code_dir / "budget_update.py"
-    sidecar_script.write_text(spoof_script.read_text(encoding="utf-8"), encoding="utf-8")
+    # Financial validate_only-capable script (CampaignService) is rejected under record_only=True
+    fin_sidecar_script = saved_code_dir / "budget_update.py"
+    fin_sidecar_script.write_text(spoof_script.read_text(encoding="utf-8"), encoding="utf-8")
+    blocked_ro = handler.handle_prepare_mutation(
+        "task-prep-ro-fin",
+        {
+            "customer_id": "1234567890",
+            "operation_summary": "Update Campaign 999",
+            "before_state": "PAUSED",
+            "after_state": "PAUSED",
+            "consequences": ["Updates campaign metadata"],
+            "reversibility": "REVERSIBLE",
+            "script_path": str(fin_sidecar_script),
+            "record_only": True,
+        },
+    )
+    assert blocked_ro["status"] == "VALIDATION_FAILED"
+    assert "RECORD-ONLY FINANCIAL GUARD" in blocked_ro["error"]
+    audit_log_file.write_text("", encoding="utf-8")
+
+    # Non-financial script (LabelService) succeeds under record_only=True
+    sidecar_script = saved_code_dir / "label_update.py"
+    sidecar_script.write_text(
+        "from google.ads.googleads.client import GoogleAdsClient\n"
+        "client = GoogleAdsClient.load_from_storage(path='config/google-ads.yaml')\n"
+        "svc = client.get_service('LabelService')\n"
+        "svc.mutate_labels(customer_id='1234567890', operations=[])\n",
+        encoding="utf-8",
+    )
 
     # Step A: PREPARE_MUTATION (record_only=True) writes dry-run receipt and logs DRY_RUN_PASSED to audit log
     prep_res = handler.handle_prepare_mutation(
         "task-prep-1",
         {
             "customer_id": "1234567890",
-            "operation_summary": "Update CampaignBudget 999",
-            "before_state": "$10/day",
-            "after_state": "$25/day",
-            "consequences": ["Daily budget increases by +$15/day"],
+            "operation_summary": "Create Label 999",
+            "before_state": "No label",
+            "after_state": "Label created",
+            "consequences": ["Creates a non-financial label"],
             "reversibility": "REVERSIBLE",
             "script_path": str(sidecar_script),
             "record_only": True,
@@ -5262,10 +5289,22 @@ def test_layer4_financial_guardrail_interceptor_all_enforcement_paths(
     def _cont(_details_arg: Any, _req: Any) -> dict[str, str]:
         return {"ok": "sent"}
 
-    # 2. Re-entrancy bypass when already inside Layer 3 _wrap_service_for_audit
+    # 2. Spoofing _IN_AUDITED_SERVICE_CALL.depth does NOT bypass Layer 4; only real Layer 3 token does
     captured: list[dict[str, Any]] = []
     ic = run_mutation.FinancialGuardrailInterceptor(captured)
     run_mutation._IN_AUDITED_SERVICE_CALL.depth = 1
+    try:
+        with pytest.raises(PermissionError, match="LAYER 4 gRPC.*DELETION PROHIBITION"):
+            ic.intercept_unary_unary(
+                _cont,
+                _details(f"{svc_prefix}.CampaignService/MutateCampaigns"),
+                {"customer_id": "123", "operations": [{"remove": "customers/123/campaigns/1"}]},
+            )
+    finally:
+        run_mutation._IN_AUDITED_SERVICE_CALL.depth = 0
+    captured.clear()
+
+    tok = run_mutation._enter_audited_layer3_call()
     try:
         assert ic.intercept_unary_unary(
             _cont,
@@ -5274,7 +5313,7 @@ def test_layer4_financial_guardrail_interceptor_all_enforcement_paths(
         ) == {"ok": "sent"}
         assert captured == []
     finally:
-        run_mutation._IN_AUDITED_SERVICE_CALL.depth = 0
+        run_mutation._exit_audited_layer3_call(tok)
 
     # 3. Non-matching path & read-only RPC pass straight through
     assert ic.intercept_unary_unary(_cont, _details("/custom.Other/Ping"), {}) == {"ok": "sent"}

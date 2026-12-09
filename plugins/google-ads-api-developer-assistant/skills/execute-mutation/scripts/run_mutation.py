@@ -64,6 +64,7 @@ _MUTATION_METHOD_PREFIXES = (
     "mutate",
     "remove_",
     "delete_",
+    "configure_",
     "apply_recommendation",
     "dismiss_recommendation",
     "upload_click_conversions",
@@ -311,9 +312,22 @@ _SENSITIVE_KEYS = frozenset({
 })
 
 _TEMPLATE_HEADERS: Dict[int, str] = {
+    0: "[CRITICAL ACCOUNT ACCESS & LINKING MUTATION — HITL CONFIRMATION REQUIRED]",
     1: "[CRITICAL FINANCIAL INFRASTRUCTURE MUTATION — HITL CONFIRMATION REQUIRED]",
     2: "[HIGH-IMPACT OPERATIONAL & SPEND MUTATION — HITL CONFIRMATION REQUIRED]",
     3: "[STRUCTURAL / ADMINISTRATIVE MUTATION — HITL CONFIRMATION REQUIRED]",
+}
+
+_TIER_0_ACCOUNT_ACCESS_CATEGORIES: Dict[str, str] = {
+    "customer_user_access_invitation_service": "Account Access & Linking",
+    "customer_user_access_service": "Account Access & Linking",
+    "customer_manager_link_service": "Account Structure & Linking",
+    "customer_client_link_service": "Account Structure & Linking",
+    "account_link_service": "Account Structure & Linking",
+    "product_link_service": "Account Structure & Linking",
+    "product_link_invitation_service": "Account Structure & Linking",
+    "data_link_service": "Account Structure & Linking",
+    "multi_party_auth_review_service": "Account Structure & Linking",
 }
 
 _TIER_1_SERVICE_CATEGORIES: Dict[str, str] = {
@@ -447,8 +461,10 @@ _TIER_3_GROUPS: Dict[str, Tuple[str, ...]] = {
 }
 
 _SERVICE_CATALOG: Dict[str, Tuple[int, str]] = {}
+for _svc, _cat in _TIER_0_ACCOUNT_ACCESS_CATEGORIES.items():
+    _SERVICE_CATALOG[_svc] = (0, _cat)
 for _svc, _cat in _TIER_1_SERVICE_CATEGORIES.items():
-    _SERVICE_CATALOG[_svc] = (1, _cat)
+    _SERVICE_CATALOG.setdefault(_svc, (1, _cat))
 for _cat, _svcs in _TIER_2_GROUPS.items():
     for _svc in _svcs:
         _SERVICE_CATALOG.setdefault(_svc, (2, _cat))
@@ -725,8 +741,10 @@ def detect_non_numeric_financial_risks(
                             "TargetSpend configured without cpc_bid_ceiling_micros or target_spend_micros",
                         )
 
-                # F4 & F9: Campaign updates (unpause, shared-budget relink, end_date clear, network expansion)
+                # F4 & F9: Campaign updates & creates (unpause, shared-budget relink, end_date clear,
+                # network expansion, portfolio bidding strategy attachment)
                 next_in_update = in_update or kl == "update"
+                is_create_ctx = kl == "create"
                 is_campaign_ctx = (
                     svc_canon == "CampaignService"
                     or "campaign_operation" in obj
@@ -736,7 +754,67 @@ def detect_non_numeric_financial_risks(
                         and "/campaigns/" in str(obj.get("resource_name"))
                     )
                 )
+                if is_create_ctx and isinstance(v, dict) and (is_campaign_ctx or svc_canon == "CampaignService"):
+                    c_status = v.get("status")
+                    c_enabled = (
+                        (isinstance(c_status, str) and c_status.strip().upper() == "ENABLED")
+                        or (isinstance(c_status, int) and not isinstance(c_status, bool) and c_status == 2)
+                    )
+                    c_budget = str(v.get("campaign_budget", "") or "").strip()
+                    # Positive existing CampaignBudget resource name (skip atomic temp IDs like /-1)
+                    is_existing_budget = bool(
+                        c_budget and re.search(r"/campaignBudgets/\d+$", c_budget)
+                    )
+                    if is_existing_budget:
+                        bud_meta = (h_state.get("budgets") or {}).get(c_budget, {})
+                        bud_m = _coerce_numeric(bud_meta.get("amount_micros"))
+                        shared_cnt = int(bud_meta.get("enabled_campaign_count", 0) or 0)
+                        if bud_m is not None and bud_m > 0:
+                            hydrated_amounts.append(
+                                ("CampaignBudgetService.amount_micros", "amount_micros", bud_m)
+                            )
+                            if c_enabled:
+                                _add(
+                                    "SHARED_BUDGET_RELINK",
+                                    f"Creating ENABLED campaign attached to existing budget '{c_budget}' "
+                                    f"({int(bud_m)} micros, {shared_cnt} enabled campaigns)",
+                                )
+                        elif c_enabled:
+                            _add(
+                                "SHARED_BUDGET_RELINK",
+                                f"Creating ENABLED campaign attached to existing budget '{c_budget}' "
+                                "with unhydrated budget amount",
+                            )
+                    c_bs = str(v.get("bidding_strategy", "") or "").strip()
+                    if c_enabled and c_bs and re.search(r"/biddingStrategies/\d+$", c_bs):
+                        _add(
+                            "PORTFOLIO_BIDDING_ATTACHED",
+                            f"Creating ENABLED campaign attached to portfolio bidding strategy '{c_bs}'",
+                        )
+                    c_ns = v.get("network_settings")
+                    if c_enabled and isinstance(c_ns, dict):
+                        expanded_c = [
+                            nk
+                            for nk in (
+                                "target_search_network",
+                                "target_content_network",
+                                "target_partner_search_network",
+                            )
+                            if c_ns.get(nk) is True
+                        ]
+                        if expanded_c:
+                            _add(
+                                "NETWORK_EXPANSION",
+                                f"Creating ENABLED campaign with inventory expansion ({', '.join(expanded_c)})",
+                            )
                 if next_in_update and (is_campaign_ctx or svc_canon == "CampaignService"):
+                    if kl == "bidding_strategy" and isinstance(v, str) and re.search(
+                        r"/biddingStrategies/\d+$", v.strip()
+                    ):
+                        _add(
+                            "PORTFOLIO_BIDDING_ATTACHED",
+                            f"Attaching campaign to portfolio bidding strategy '{v.strip()}'",
+                        )
                     if kl == "status" and (
                         (isinstance(v, str) and v.strip().upper() == "ENABLED")
                         or (isinstance(v, int) and not isinstance(v, bool) and v == 2)
@@ -1080,10 +1158,21 @@ def classify_mutation(
         best_tier = 2
         best_cat = "Core Spend & Status Control"
 
+    # Promote CustomerService.create_customer_client to Tier 0 Account Access & Linking
+    is_create_customer_client = any(
+        isinstance(c, dict)
+        and str(c.get("method", "")).strip().lower() == "create_customer_client"
+        for c in (rpc_calls or [])
+    ) or ("create_customer_client" in prose.lower())
+    if is_create_customer_client:
+        best_tier = 0
+        best_cat = "Account Access & Linking"
+        matched_any = True
+
     non_num_risks = detect_non_numeric_financial_risks(
         rpc_calls=rpc_calls, hydrated_state=hydrated_state
     )
-    if non_num_risks["flags"]:
+    if non_num_risks["flags"] and best_tier > 1:
         best_tier = 1
         best_cat = "Financial & Bidding Impact"
         matched_any = True
@@ -1662,6 +1751,34 @@ def is_tier1_financial_mutates_enabled() -> bool:
                     parsed = parse_allow_tier1_financial_mutates_value(f.read())
                 if parsed is not None:
                     return parsed
+            except OSError:
+                continue
+
+    return False
+
+
+def parse_allow_account_access_mutates_value(raw_text: str) -> Optional[bool]:
+    """Parses 'allow_account_access_mutates = <true, false>' from TOML or text."""
+    return _parse_bool_config_key(raw_text, "allow_account_access_mutates")
+
+
+def is_account_access_mutates_enabled() -> bool:
+    """Returns whether an Account Owner explicitly enabled Tier 0 Account Access/Linking writes."""
+    env_override = os.environ.get(
+        "GOOGLE_ADS_ALLOW_ACCOUNT_ACCESS_MUTATES", ""
+    ).strip()
+    if env_override:
+        parsed_env = parse_allow_account_access_mutates_value(env_override)
+        return bool(parsed_env) if parsed_env is not None else False
+
+    for candidate in get_execute_mutates_paths():
+        if os.path.isfile(candidate):
+            try:
+                with open(candidate, "r", encoding="utf-8") as f:
+                    parsed = parse_allow_account_access_mutates_value(f.read())
+                if parsed is not None:
+                    return parsed
+                return False
             except OSError:
                 continue
 
@@ -3027,21 +3144,37 @@ def _extract_payload_deletion_violations(
                 })
             elif (
                 k_lower in ("status", "proposal_type", "proposed_proposal_type")
-                and isinstance(v, str)
-                and v.strip().upper() in ("REMOVED", "REMOVE")
+                and (
+                    (
+                        isinstance(v, str)
+                        and v.strip().upper() in ("REMOVED", "REMOVE")
+                    )
+                    or (
+                        isinstance(v, int)
+                        and not isinstance(v, bool)
+                        and (
+                            (k_lower == "status" and v == 4)
+                            or (
+                                k_lower in ("proposal_type", "proposed_proposal_type")
+                                and v == 3
+                            )
+                        )
+                    )
+                )
             ):
+                obs_val = v.strip() if isinstance(v, str) else f"{v} (REMOVED/REMOVE)"
                 msg = (
                     "BLOCKED BY DELETION PROHIBITION (HITL GUARD): "
                     "Deletion/remove mutations are prohibited; only 'create' "
                     "and 'update' operations are allowed (observed "
-                    f"'{k_lower}={v.strip()}' in "
+                    f"'{k_lower}={obs_val}' in "
                     f"{svc_prefix}{m_clean or 'mutate'}). To stop delivery "
                     "without deleting a resource, update its status to PAUSED."
                 )
                 out.append({
                     "reason_type": "payload_removed_status",
                     "field_or_method": k_lower,
-                    "observed_value": v.strip(),
+                    "observed_value": obs_val,
                     "message": msg,
                 })
             else:
@@ -3659,11 +3792,46 @@ def _wrap_service_for_audit(
                     captured_calls.append(call_record)
                     raise PermissionError(err_msg)
 
+                # Pre-RPC Tier 0 Account Access & Linking default read-only check
+                rpc_tier = classify_mutation(rpc_calls=[call_record])["tier_number"]
+                if (
+                    is_live_rpc
+                    and rpc_tier == 0
+                    and not is_account_access_mutates_enabled()
+                ):
+                    err_msg = (
+                        "BLOCKED BEFORE RPC (TIER 0 ACCOUNT ACCESS POSTURE): "
+                        f"{svc_name}.{m_name} is a Tier 0 Account Access / "
+                        "Linking service (read-only by default). Set "
+                        "'allow_account_access_mutates = true' in "
+                        "config/assistant_config to enable live Tier 0 writes."
+                    )
+                    call_record.update({
+                        "received_at_iso": (
+                            datetime.datetime.now(
+                                datetime.timezone.utc
+                            ).isoformat()
+                        ),
+                        "duration_ms": round(
+                            (time.perf_counter() - t0) * 1000.0, 3
+                        ),
+                        "status": "BLOCKED_TIER0_ACCOUNT_ACCESS_POSTURE",
+                        "expected_request_sha256": None,
+                        "request_sha256_verified": False,
+                        "google_ads_request_id": None,
+                        "response_payload": {
+                            "exception_type": "PermissionError",
+                            "message": err_msg,
+                        },
+                        "error": err_msg,
+                    })
+                    captured_calls.append(call_record)
+                    raise PermissionError(err_msg)
+
                 # Pre-RPC Tier 1 Read-Only Posture check
                 if (
                     is_live_rpc
-                    and classify_mutation(rpc_calls=[call_record])["tier_number"]
-                    == 1
+                    and rpc_tier == 1
                     and not is_tier1_financial_mutates_enabled()
                 ):
                     err_msg = (
@@ -3766,8 +3934,7 @@ def _wrap_service_for_audit(
                     call_record["expected_request_sha256"] = req_sha256
                     call_record["request_sha256_verified"] = True
 
-                _prev_depth = getattr(_IN_AUDITED_SERVICE_CALL, "depth", 0)
-                _IN_AUDITED_SERVICE_CALL.depth = _prev_depth + 1
+                _reentrancy_tok = _enter_audited_layer3_call()
                 try:
                     if not dry_run_mode and trace_file:
                         dispatched_rec = dict(call_record)
@@ -3793,6 +3960,8 @@ def _wrap_service_for_audit(
                         "response_payload": resp_payload,
                         "error": None,
                     })
+                    if is_live_rpc and not dry_run_mode:
+                        _record_single_live_rpc_spend(call_record)
                     captured_calls.append(call_record)
                     return response
                 except Exception as ex:  # pylint: disable=broad-exception-caught
@@ -3820,7 +3989,7 @@ def _wrap_service_for_audit(
                     captured_calls.append(call_record)
                     raise
                 finally:
-                    _IN_AUDITED_SERVICE_CALL.depth = _prev_depth
+                    _exit_audited_layer3_call(_reentrancy_tok)
 
             setattr(_wrapped, "_is_audit_wrapped", True)
             return _wrapped
@@ -3837,7 +4006,67 @@ def _wrap_service_for_audit(
     return service
 
 
+def _build_layer3_reentrancy_gate() -> Tuple[Any, Any, Any]:
+    """Creates a closure-private re-entrancy token gate immune to module-global tampering."""
+    _tls = threading.local()
+    _valid_tokens: Set[int] = set()
+    _lock = threading.Lock()
+
+    def _enter() -> object:
+        tok = object()
+        with _lock:
+            _valid_tokens.add(id(tok))
+        stack = getattr(_tls, "tokens", None)
+        if stack is None:
+            stack = []
+            _tls.tokens = stack
+        stack.append(tok)
+        return tok
+
+    def _exit(tok: object) -> None:
+        stack = getattr(_tls, "tokens", None)
+        if stack and tok in stack:
+            stack.remove(tok)
+        with _lock:
+            _valid_tokens.discard(id(tok))
+
+    def _is_active() -> bool:
+        stack = getattr(_tls, "tokens", None)
+        if not stack:
+            return False
+        with _lock:
+            return any(id(t) in _valid_tokens for t in stack)
+
+    return _enter, _exit, _is_active
+
+
+_enter_audited_layer3_call, _exit_audited_layer3_call, _is_in_audited_layer3_call = (
+    _build_layer3_reentrancy_gate()
+)
+# Retained only as a non-authoritative compatibility object; modifying it never bypasses Layer 4.
 _IN_AUDITED_SERVICE_CALL = threading.local()
+
+
+def _record_single_live_rpc_spend(call_rec: Dict[str, Any]) -> None:
+    """Synchronously appends committed additive spend for one live RPC to the 24h ledger."""
+    try:
+        facts = extract_payload_bound_facts(rpc_calls=[call_rec])
+        delta = int(facts.get("aggregate_daily_micros", 0) or 0)
+        if delta <= 0:
+            return
+        cids = facts.get("payload_customer_ids") or []
+        cid = str(cids[0]) if cids else ""
+        op_sum = f"{call_rec.get('service', '')}.{call_rec.get('method', '')}".strip(".")
+        record_committed_financial_spend(
+            customer_id=cid,
+            delta_micros=delta,
+            operation_summary=op_sum,
+        )
+        call_rec["spend_recorded"] = True
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
+
 _GRPC_METHOD_RE = re.compile(
     r"^/google\.ads\.googleads\.v\d+\.services\.([^/]+)/([^/]+)$"
 )
@@ -3922,17 +4151,25 @@ class FinancialGuardrailInterceptor(_GRPC_UNARY_BASE):
             "request_sha256_verified": True,
             "error": _format_grpc_error(error) if error is not None else None,
         })
+        if error is None and not self.dry_run_mode:
+            payload_vo = (
+                call_rec.get("request_payload", {}).get("validate_only")
+                if isinstance(call_rec.get("request_payload"), dict)
+                else None
+            )
+            if payload_vo is not True:
+                _record_single_live_rpc_spend(call_rec)
         self.captured_calls.append(call_rec)
 
     def _precheck(
         self, client_call_details: Any, request: Any
     ) -> Optional[Tuple[Dict[str, Any], float]]:
-        """Runs HITL/Tier 1/limit checks; returns (call_rec, t0) or None to pass through.
+        """Runs HITL/Tier 0/Tier 1/limit checks; returns (call_rec, t0) or None to pass through.
 
         Raises:
             PermissionError: When the mutate call must be blocked.
         """
-        if getattr(_IN_AUDITED_SERVICE_CALL, "depth", 0) > 0:
+        if _is_in_audited_layer3_call():
             return None
 
         parsed = self._parse_method_path(
@@ -4008,9 +4245,16 @@ class FinancialGuardrailInterceptor(_GRPC_UNARY_BASE):
                 "BLOCKED_MUTATES_DISABLED",
                 f"LAYER 4 gRPC: execute_mutates = false blocks {svc_name}.{method_snake}.",
             )
+        l4_tier = classify_mutation(rpc_calls=[call_rec])["tier_number"]
+        if is_live and l4_tier == 0 and not is_account_access_mutates_enabled():
+            _block(
+                "BLOCKED_TIER0_ACCOUNT_ACCESS_POSTURE",
+                f"LAYER 4 gRPC: Tier 0 account access service {svc_name}.{method_snake} "
+                "requires allow_account_access_mutates = true.",
+            )
         if (
             is_live
-            and classify_mutation(rpc_calls=[call_rec])["tier_number"] == 1
+            and l4_tier == 1
             and not is_tier1_financial_mutates_enabled()
         ):
             _block(
@@ -4241,10 +4485,101 @@ def _run_target_script_with_interception(
         except (ImportError, AttributeError, TypeError):
             aio_mod = None
 
+    # Layer 4 HTTP/REST guard: prevent scripts from bypassing gRPC interceptors via REST transport
+    # or loopback A2A sidecar calls.
+    _rest_readonly_re = re.compile(
+        r"(?i):(?:search|searchStream|list[A-Za-z]*|get[A-Za-z]*|suggest[A-Za-z]*|"
+        r"fetch[A-Za-z]*|quote[A-Za-z]*|generate(?!PMaxDraftCampaign\b)[A-Za-z]*)\b"
+    )
+    _loopback_a2a_re = re.compile(
+        r"(?i)(?:(?:127\.0\.0\.1|localhost|\[::1\]):8900(?:/|\b)|/v1/a2a/tasks\b)"
+    )
+
+    def _check_rest_url_allowed(url_str: str, method_str: str = "GET") -> None:
+        u = str(url_str or "")
+        m = str(method_str or "GET").upper()
+        if _loopback_a2a_re.search(u):
+            raise PermissionError(
+                "LAYER 4 HTTP: Blocked direct loopback A2A sidecar request from "
+                f"intercepted script ({m} {u})."
+            )
+        if "googleads.googleapis.com" in u.lower():
+            has_colon_action = bool(re.search(r"/[^/\s?]+:[A-Za-z][A-Za-z0-9_]*", u))
+            is_readonly_action = bool(_rest_readonly_re.search(u))
+            if (m != "GET" and not is_readonly_action) or (
+                has_colon_action and not is_readonly_action
+            ):
+                raise PermissionError(
+                    "LAYER 4 HTTP: Blocked direct Google Ads REST mutation from "
+                    f"intercepted script ({m} {u}). Use the gRPC client library "
+                    "through run_mutation.py instead."
+                )
+
+    _orig_urlopen = None
+    _orig_http_request = None
+    _orig_requests_session_req = None
+    _urllib_req_mod: Any = None
+    _http_client_mod: Any = None
+    _requests_mod: Any = None
+    try:
+        import urllib.request as _urllib_req_mod  # pylint: disable=import-outside-toplevel
+
+        _orig_urlopen = _urllib_req_mod.urlopen
+
+        def _guarded_urlopen(url: Any, *args: Any, **kwargs: Any) -> Any:
+            target_url = getattr(url, "full_url", str(url))
+            req_method = (
+                url.get_method()
+                if hasattr(url, "get_method")
+                else ("POST" if (len(args) >= 1 and args[0] is not None) or kwargs.get("data") is not None else "GET")
+            )
+            _check_rest_url_allowed(target_url, req_method)
+            return _orig_urlopen(url, *args, **kwargs)
+
+        _urllib_req_mod.urlopen = _guarded_urlopen
+    except (ImportError, AttributeError):
+        _urllib_req_mod = None
+    try:
+        import http.client as _http_client_mod  # pylint: disable=import-outside-toplevel
+
+        _orig_http_request = _http_client_mod.HTTPConnection.request
+
+        def _guarded_http_request(
+            self: Any, method: str, url: str, *args: Any, **kwargs: Any
+        ) -> Any:
+            host = str(getattr(self, "host", "") or "")
+            port = getattr(self, "port", None)
+            full_target = f"{host}:{port}{url}" if port else f"{host}{url}"
+            _check_rest_url_allowed(full_target, method)
+            return _orig_http_request(self, method, url, *args, **kwargs)
+
+        _http_client_mod.HTTPConnection.request = _guarded_http_request
+    except (ImportError, AttributeError):
+        _http_client_mod = None
+    try:
+        _requests_mod = importlib.import_module("requests")
+        _orig_requests_session_req = _requests_mod.Session.request
+
+        def _guarded_requests_req(
+            self: Any, method: str, url: str, *args: Any, **kwargs: Any
+        ) -> Any:
+            _check_rest_url_allowed(url, method)
+            return _orig_requests_session_req(self, method, url, *args, **kwargs)
+
+        _requests_mod.Session.request = _guarded_requests_req
+    except (ImportError, AttributeError):
+        _requests_mod = None
+
     sys.argv = [script_path, *script_args]
     try:
         runpy.run_path(script_path, run_name="__main__")
     finally:
+        if _urllib_req_mod is not None and _orig_urlopen is not None:
+            _urllib_req_mod.urlopen = _orig_urlopen
+        if _http_client_mod is not None and _orig_http_request is not None:
+            _http_client_mod.HTTPConnection.request = _orig_http_request
+        if _requests_mod is not None and _orig_requests_session_req is not None:
+            _requests_mod.Session.request = _orig_requests_session_req
         if grpc_live is not None and orig_grpc_secure is not None:
             grpc_live.secure_channel = orig_grpc_secure
         if grpc_live is not None and orig_grpc_insecure is not None:
@@ -5004,6 +5339,107 @@ def _remove_stale_receipts() -> None:
                     pass
 
 
+def _compute_local_import_hashes(
+    script_path: str, *, max_depth: int = 4, max_files: int = 30
+) -> Dict[str, str]:
+    """Computes SHA-256 digests for local .py modules imported by script_path."""
+    import ast as _ast  # pylint: disable=import-outside-toplevel
+
+    resolved_root = os.path.realpath(script_path)
+    visited: Set[str] = {resolved_root}
+    queue: List[Tuple[str, int]] = [(resolved_root, 0)]
+    hashes: Dict[str, str] = {}
+    cwd_real = os.path.realpath(os.getcwd())
+
+    while queue and len(hashes) < max_files:
+        cur_file, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            with open(cur_file, "r", encoding="utf-8") as fh:
+                tree = _ast.parse(fh.read())
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        cur_dir = os.path.dirname(cur_file)
+        search_roots = [cur_dir] + ([cwd_real] if cwd_real != cur_dir else [])
+        mod_refs: List[Tuple[str, int]] = []
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import):
+                for alias in node.names:
+                    mod_refs.append((alias.name, 0))
+            elif isinstance(node, _ast.ImportFrom):
+                base_m = node.module or ""
+                mod_refs.append((base_m, int(node.level or 0)))
+                for alias in node.names:
+                    if alias.name != "*":
+                        full = f"{base_m}.{alias.name}" if base_m else alias.name
+                        mod_refs.append((full, int(node.level or 0)))
+        for mod_name, level in mod_refs:
+            if not mod_name and level == 0:
+                continue
+            if mod_name.split(".", 1)[0] in ("google", "grpc", "yaml", "pytest", "ruff"):
+                continue
+            parts = [p for p in mod_name.split(".") if p]
+            if level > 0:
+                anchor = cur_dir
+                for _ in range(level - 1):
+                    anchor = os.path.dirname(anchor)
+                bases = [anchor]
+            else:
+                bases = search_roots
+            for base in bases:
+                rel_p = os.path.join(*parts) if parts else ""
+                cands = (
+                    [
+                        os.path.join(base, f"{rel_p}.py"),
+                        os.path.join(base, rel_p, "__init__.py"),
+                    ]
+                    if rel_p
+                    else [os.path.join(base, "__init__.py")]
+                )
+                for cand in cands:
+                    if os.path.isfile(cand):
+                        rcand = os.path.realpath(cand)
+                        if rcand not in visited:
+                            visited.add(rcand)
+                            try:
+                                hashes[rcand] = compute_file_sha256(rcand)
+                            except OSError:
+                                pass
+                            queue.append((rcand, depth + 1))
+                        break
+    return hashes
+
+
+def _try_hydrate_financial_context_for_dry_run(
+    customer_id: str,
+    rpc_calls: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Best-effort live GAQL hydration during --dry-run (currency + referenced budgets/campaigns)."""
+    clean_cid = re.sub(r"\D+", "", str(customer_id or ""))
+    if not clean_cid or not rpc_calls:
+        return None
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    try:
+        gads_mod = importlib.import_module("google.ads.googleads.client")
+        cfg_path = os.environ.get("GOOGLE_ADS_CONFIGURATION_FILE_PATH", "").strip()
+        if not cfg_path or not os.path.isfile(cfg_path):
+            cand = os.path.abspath("config/google-ads.yaml")
+            cfg_path = cand if os.path.isfile(cand) else ""
+        if not cfg_path:
+            return None
+        client = gads_mod.GoogleAdsClient.load_from_storage(path=cfg_path)
+        hydrated = hydrate_financial_context(
+            client=client,
+            customer_id=clean_cid,
+            rpc_calls=rpc_calls,
+        )
+        return hydrated if isinstance(hydrated, dict) and hydrated else None
+    except Exception:  # pylint: disable=broad-exception-caught
+        return None
+
+
 def write_dry_run_receipt(
     customer_id: str,
     operation_summary: str,
@@ -5026,8 +5462,10 @@ def write_dry_run_receipt(
     resolved_script = os.path.abspath(script_path) if script_path else ""
     if resolved_script and os.path.isfile(resolved_script):
         script_hash = compute_file_sha256(resolved_script)
+        imported_module_hashes = _compute_local_import_hashes(resolved_script)
     else:
         script_hash = ""
+        imported_module_hashes = {}
 
     now_ts = time.time()
     now_iso = datetime.datetime.fromtimestamp(
@@ -5062,7 +5500,8 @@ def write_dry_run_receipt(
     ).strip().upper()
 
     # Enforce prohibition of deletion/remove mutations (only create and update
-    # are allowed).
+    # are allowed) BEFORE record_only checks so deletions always audit as
+    # BLOCKED_PROHIBITED_DELETION.
     allowed_non_delete, delete_err, _ = check_prohibited_deletion_mutation(
         operation_summary=operation_summary,
         after_state=after_state,
@@ -5072,6 +5511,14 @@ def write_dry_run_receipt(
     if not allowed_non_delete and delete_err:
         _remove_stale_receipts()
         raise ValueError(delete_err)
+
+    if record_only and resolved_script and _script_calls_financial_vo_rpc(resolved_script):
+        _remove_stale_receipts()
+        raise ValueError(
+            "BLOCKED BY RECORD-ONLY FINANCIAL GUARD: record_only=True is "
+            "prohibited for scripts calling financial validate_only-capable "
+            "RPCs. Run a live validate_only=True dry-run instead."
+        )
 
     # Enforce configured financial transaction upper limits at the HITL step
     within_fin_limits, fin_limit_err, _ = check_financial_transaction_limits(
@@ -5181,6 +5628,7 @@ def write_dry_run_receipt(
         "reversibility": reversibility.strip().upper(),
         "script_path": resolved_script,
         "script_sha256": script_hash,
+        "imported_modules_sha256": imported_module_hashes,
         "script_args": [str(a) for a in script_args or []],
         "record_only": bool(record_only),
         "create_params_sha256": clean_create_sha or None,
@@ -5862,11 +6310,22 @@ def load_and_verify_receipt(
         )
 
     # Verify financial transaction upper limits against config/financial_limits
+    receipt_cid = str(receipt.get("customer_id", "") or "").strip() or None
+    receipt_cur = str(receipt.get("currency_code", "") or "").strip().upper() or None
+    receipt_hydrated = (
+        receipt.get("hydrated_state")
+        if isinstance(receipt.get("hydrated_state"), dict)
+        else None
+    )
     within_fin_limits, fin_limit_err, _ = check_financial_transaction_limits(
         operation_summary=str(receipt.get("operation_summary", "")),
         after_state=str(receipt.get("after_state", "")),
         rpc_calls=rpc_list,
         script_path=effective_script if effective_script else None,
+        receipt=receipt,
+        customer_id=receipt_cid,
+        currency_code=receipt_cur,
+        hydrated_state=receipt_hydrated,
     )
     if not within_fin_limits and fin_limit_err:
         return (
@@ -5930,6 +6389,28 @@ def load_and_verify_receipt(
                 ),
                 receipt,
             )
+        recorded_imports = receipt.get("imported_modules_sha256")
+        if isinstance(recorded_imports, dict) and recorded_imports:
+            for imp_path, imp_expected in recorded_imports.items():
+                if not os.path.isfile(imp_path):
+                    return (
+                        False,
+                        (
+                            f"Imported helper module '{imp_path}' referenced by "
+                            f"'{script_path}' was removed after dry-run. Re-run --dry-run."
+                        ),
+                        receipt,
+                    )
+                if compute_file_sha256(imp_path) != str(imp_expected):
+                    return (
+                        False,
+                        (
+                            f"Imported helper module '{imp_path}' was modified after "
+                            "the validate_only=True dry-run (SHA-256 mismatch). "
+                            "Re-run --dry-run before executing."
+                        ),
+                        receipt,
+                    )
 
     # Verify canonical mutate request SHA-256 integrity on the receipt
     recorded_req_sha = str(receipt.get("request_sha256", "")).strip()
@@ -6732,6 +7213,9 @@ def main() -> None:
                     print(no_rpc_err, file=sys.stderr)
                     sys.exit(2)
 
+        hydrated_dry = _try_hydrate_financial_context_for_dry_run(
+            args.customer_id, captured_calls
+        )
         try:
             receipt = write_dry_run_receipt(
                 customer_id=args.customer_id,
@@ -6748,6 +7232,7 @@ def main() -> None:
                 script_args=list(extra_args),
                 record_only=bool(args.record_only),
                 currency_code=args.currency_code or None,
+                hydrated_state=hydrated_dry,
             )
         except ValueError as exc:
             exc_text = str(exc)
@@ -6809,7 +7294,30 @@ def main() -> None:
             rpc_calls=captured_calls,
             receipt=receipt,
         )
-        print(format_verification_card(receipt))
+        card_text = format_verification_card(receipt)
+        ch_code = str(receipt.get("challenge_code") or "").strip()
+        active_dry_pol, _ = read_financial_policy()
+        if (
+            active_dry_pol.get("require_typed_challenge", False)
+            and ch_code
+            and ch_code in card_text
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            # Deliver typed challenge code directly to the human terminal (/dev/tty) so
+            # LLM-captured stdout cannot self-supply --confirm-code.
+            try:
+                with open("/dev/tty", "w", encoding="utf-8") as tty_out:
+                    tty_out.write(
+                        f"\n[HITL TERMINAL CHALLENGE CODE] Supply --confirm-code {ch_code} "
+                        "to authorize live execution.\n"
+                    )
+                    tty_out.flush()
+                card_text = card_text.replace(
+                    ch_code, "[DISPLAYED ON /dev/tty ONLY]"
+                )
+            except OSError:
+                pass
+        print(card_text)
         return
 
     # Phase 2: --execute
@@ -6942,6 +7450,53 @@ def main() -> None:
             script_path=script_path,
         )
     )
+    # Enforce Tier 0 Account Access & Linking default read-only posture (separate opt-in)
+    receipt_ato = receipt.get("ato_escalation")
+    is_tier0_receipt = int(receipt_cls.get("tier_number", 3)) == 0 or (
+        isinstance(receipt_ato, dict) and bool(receipt_ato.get("is_ato_risk"))
+    )
+    if is_tier0_receipt and not is_account_access_mutates_enabled():
+        blocked_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        tier0_err = (
+            "BLOCKED BY TIER 0 ACCOUNT ACCESS POSTURE: Account access, user "
+            "invitation, and account/manager/product linking services are "
+            "read-only by default even when execute_mutates = true. "
+            "An Account Owner must explicitly set "
+            "'allow_account_access_mutates = true' in config/assistant_config "
+            "(or GOOGLE_ADS_ALLOW_ACCOUNT_ACCESS_MUTATES=true) before --execute."
+        )
+        append_mutation_audit_log(
+            phase="EXECUTE",
+            status="BLOCKED_TIER0_ACCOUNT_ACCESS_POSTURE",
+            customer_id=args.customer_id or str(receipt.get("customer_id", "")),
+            operation_summary=str(
+                args.operation or receipt.get("operation_summary", "")
+            ),
+            before_state=str(receipt.get("before_state", args.before)),
+            after_state=str(
+                receipt.get("after_state", args.after or args.operation)
+            ),
+            consequences=[
+                str(c) for c in receipt.get("consequences", []) if str(c).strip()
+            ],
+            reversibility=str(receipt.get("reversibility", args.reversibility)),
+            script_path=script_path,
+            script_sha256=script_sha256,
+            validate_only=False,
+            request_sent_at_iso=blocked_iso,
+            response_received_at_iso=blocked_iso,
+            duration_ms=0.0,
+            exit_code=2,
+            stdout="",
+            stderr=tier0_err,
+            command=[sys.executable, script_path, "--execute", *extra_args],
+            rpc_calls=[],
+            receipt=receipt,
+        )
+        print(tier0_err, file=sys.stderr)
+        sys.exit(2)
+
+    # Enforce Tier 1 Financial Services default read-only posture (Policy §2.3A & §4.1)
     if (
         int(receipt_cls.get("tier_number", 3)) == 1
         and not is_tier1_financial_mutates_enabled()
@@ -6989,7 +7544,7 @@ def main() -> None:
     active_policy, _ = read_financial_policy()
     if active_policy.get("require_typed_challenge", False) and int(
         receipt_cls.get("tier_number", 3)
-    ) in (1, 3):
+    ) in (0, 1, 3):
         expected_code = str(
             receipt.get("challenge_code")
             or str(receipt.get("request_sha256", ""))[:6]
@@ -6999,8 +7554,9 @@ def main() -> None:
             ch_err = (
                 "BLOCKED BY HITL CHALLENGE CODE: Tier "
                 f"{int(receipt_cls.get('tier_number', 3))} mutation requires "
-                f"--confirm-code {expected_code} (matching receipt "
-                "request_sha256) because [policy] require_typed_challenge = true."
+                "a valid --confirm-code matching the dry-run receipt because "
+                "[policy] require_typed_challenge = true. Ask the user to "
+                "provide the 6-character challenge code from their terminal."
             )
             print(ch_err, file=sys.stderr)
             sys.exit(2)
@@ -7128,7 +7684,7 @@ def main() -> None:
     ]
     rec_only_val = receipt.get("record_only")
     is_record_only_receipt = isinstance(rec_only_val, bool) and rec_only_val
-    uses_non_vo_method = False
+    only_non_vo_methods = False
     if not expected_rpc_hashes and os.path.isfile(script_path):
         try:
             with open(script_path, "r", encoding="utf-8") as sf:
@@ -7138,14 +7694,17 @@ def main() -> None:
                         re.sub(r"(?m)^\s*#.*$", "", sf.read()),
                     )
                 )
-            uses_non_vo_method = bool(
-                exec_src_methods & _NON_VALIDATE_ONLY_MUTATION_METHODS
-            )
+            script_mut_methods = {
+                m for m in exec_src_methods if m.startswith(_MUTATION_METHOD_PREFIXES)
+            }
+            non_vo_hits = script_mut_methods & _NON_VALIDATE_ONLY_MUTATION_METHODS
+            vo_capable_hits = script_mut_methods - _NON_VALIDATE_ONLY_MUTATION_METHODS
+            only_non_vo_methods = bool(non_vo_hits) and not bool(vo_capable_hits)
         except OSError:
-            uses_non_vo_method = False
+            only_non_vo_methods = False
 
     enforce_live_hash = bool(expected_rpc_hashes) or (
-        not is_record_only_receipt and not uses_non_vo_method
+        not is_record_only_receipt and not only_non_vo_methods
     )
     expected_hashes_arg = expected_rpc_hashes if enforce_live_hash else None
 
@@ -7415,19 +7974,31 @@ def main() -> None:
         audit_id=audit_entry["audit_id"],
     )
     # Record committed additive micros into the rolling 24h spend ledger (F2/HITL-4.2)
-    committed_facts = extract_payload_bound_facts(
-        rpc_calls=captured_calls or receipt.get("dry_run_rpc_calls"),
-        currency_code=receipt.get("currency_code"),
+    # Skip calls already recorded synchronously by Layer 3/4 interceptors to avoid double-counting.
+    unrecorded_calls = [
+        c
+        for c in (captured_calls or [])
+        if isinstance(c, dict) and not c.get("spend_recorded")
+    ]
+    spend_source = (
+        unrecorded_calls
+        if captured_calls
+        else receipt.get("dry_run_rpc_calls")
     )
-    committed_delta = int(committed_facts.get("aggregate_daily_micros", 0) or 0)
-    if committed_delta > 0:
-        record_committed_financial_spend(
-            customer_id=cid,
-            delta_micros=committed_delta,
-            currency_code=str(receipt.get("currency_code") or ""),
-            audit_id=str(audit_entry.get("audit_id", "")),
-            operation_summary=operation_summary,
+    if spend_source:
+        committed_facts = extract_payload_bound_facts(
+            rpc_calls=spend_source,
+            currency_code=receipt.get("currency_code"),
         )
+        committed_delta = int(committed_facts.get("aggregate_daily_micros", 0) or 0)
+        if committed_delta > 0:
+            record_committed_financial_spend(
+                customer_id=cid,
+                delta_micros=committed_delta,
+                currency_code=str(receipt.get("currency_code") or ""),
+                audit_id=str(audit_entry.get("audit_id", "")),
+                operation_summary=operation_summary,
+            )
     print(result.stdout)
     if result.stderr:
         print(result.stderr, file=sys.stderr)

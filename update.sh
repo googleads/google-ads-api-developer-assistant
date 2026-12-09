@@ -238,8 +238,8 @@ is_enabled() {
   esac
 }
 
-# Disable background git maintenance/gc to prevent transient .git/objects/maintenance.lock races during cp -r
-export GIT_CONFIG_PARAMETERS="'maintenance.auto=false' 'gc.auto=0' 'gc.autoDetach=false'"
+# Disable background git maintenance/gc and harden git against repo hooks/fsmonitor/symlinks
+export GIT_CONFIG_PARAMETERS="'maintenance.auto=false' 'gc.auto=0' 'gc.autoDetach=false' 'core.hooksPath=/dev/null' 'core.fsmonitor=false' 'core.symlinks=false'"
 
 # Helper to safely copy a directory (including git repos) without failing on transient git lock files
 safe_copy_dir() {
@@ -279,7 +279,7 @@ update_git_repo() {
         git branch --set-upstream-to="origin/${default_branch}" "${default_branch}" >/dev/null 2>&1 || true
       fi
     fi
-    git -c core.longpaths=true -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false pull
+    git -c core.longpaths=true -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false pull
   )
 }
 
@@ -306,16 +306,69 @@ merge_financial_limits() {
 
   if [[ -n "${py_cmd}" ]]; then
     "${py_cmd}" - "${template_file}" "${backup_file}" <<'PYEOF'
+import json
 import os
 import re
 import sys
 
 template_path, backup_path = sys.argv[1], sys.argv[2]
-overrides = {}
-section = ""
-
 with open(backup_path, "r", encoding="utf-8") as bf:
-    for raw in bf:
+    backup_raw = bf.read()
+
+overrides = {}
+preserved_sections = []
+
+def _fmt_toml(val):
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    return json.dumps(str(val))
+
+def _flatten(tbl, prefix=""):
+    out = {}
+    for k, v in tbl.items():
+        if not prefix and k in ("policy", "currency", "customer") and isinstance(v, dict):
+            continue
+        full = f"{prefix}.{k}" if prefix else k
+        if isinstance(v, dict):
+            out.update(_flatten(v, full))
+        else:
+            out[full] = v
+    return out
+
+parsed_toml = None
+try:
+    import tomllib
+    loaded = tomllib.loads(backup_raw)
+    if isinstance(loaded, dict):
+        parsed_toml = loaded
+except Exception:
+    parsed_toml = None
+
+if parsed_toml is not None:
+    for k, v in _flatten(parsed_toml).items():
+        if isinstance(v, str) and v.strip().upper() == "LOCKED":
+            overrides[k] = '"LOCKED"'
+        elif not isinstance(v, bool) and isinstance(v, (int, float)) and float(v) != 0.0:
+            overrides[k] = str(v)
+    raw_pol = parsed_toml.get("policy")
+    if isinstance(raw_pol, dict) and raw_pol:
+        preserved_sections.append("\n[policy]")
+        for pk, pv in raw_pol.items():
+            if not isinstance(pv, dict):
+                preserved_sections.append(f"{pk} = {_fmt_toml(pv)}")
+    for scope_name in ("currency", "customer"):
+        raw_scope = parsed_toml.get(scope_name)
+        if isinstance(raw_scope, dict):
+            for sid, tbl in raw_scope.items():
+                if isinstance(tbl, dict) and tbl:
+                    preserved_sections.append(f"\n[{scope_name}.{sid}]")
+                    for fk, fv in _flatten(tbl).items():
+                        preserved_sections.append(f"{fk} = {_fmt_toml(fv)}")
+else:
+    section = ""
+    for raw in backup_raw.splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
@@ -329,13 +382,16 @@ with open(backup_path, "r", encoding="utf-8") as bf:
             val_str = kv_m.group(2).strip().strip("\"'")
             if section and "." not in key:
                 key = f"{section}.{key}"
-            try:
-                if float(val_str) != 0.0:
-                    overrides[key] = val_str
-            except ValueError:
-                pass
+            if val_str.upper() == "LOCKED":
+                overrides[key] = '"LOCKED"'
+            else:
+                try:
+                    if float(val_str) != 0.0:
+                        overrides[key] = val_str
+                except ValueError:
+                    pass
 
-if overrides:
+if overrides or preserved_sections:
     with open(template_path, "r", encoding="utf-8") as tf:
         t_lines = tf.readlines()
     applied = set()
@@ -356,6 +412,10 @@ if overrides:
             if out_lines and not out_lines[-1].endswith("\n"):
                 out_lines[-1] += "\n"
             out_lines.append(f"{k} = {v}\n")
+    if preserved_sections:
+        if out_lines and not out_lines[-1].endswith("\n"):
+            out_lines[-1] += "\n"
+        out_lines.append("\n".join(preserved_sections) + "\n")
     with open(template_path, "w", encoding="utf-8") as tf:
         tf.writelines(out_lines)
     try:
@@ -399,6 +459,7 @@ detect_and_seed_api_version() {
     local cid="12345678"
     local exec_mutates="false"
     local tier1_mutates="false"
+    local account_access_mutates="false"
     local plugin_enabled="true"
     local extra_lines=""
     if [[ -f "${cfg_file}" ]]; then
@@ -426,12 +487,17 @@ detect_and_seed_api_version() {
       if [[ "${existing_t1}" == "true" || "${existing_t1}" == "false" ]]; then
         tier1_mutates="${existing_t1}"
       fi
+      local existing_t0=""
+      existing_t0=$(grep -E '^[[:space:]]*allow_account_access_mutates[[:space:]]*=' "${cfg_file}" 2>/dev/null | tail -n 1 | sed -E 's/^[[:space:]]*allow_account_access_mutates[[:space:]]*=[[:space:]]*["'\'']?(true|false|TRUE|FALSE)["'\'']?.*$/\1/' | tr '[:upper:]' '[:lower:]' || true)
+      if [[ "${existing_t0}" == "true" || "${existing_t0}" == "false" ]]; then
+        account_access_mutates="${existing_t0}"
+      fi
       local existing_en=""
       existing_en=$(grep -E '^[[:space:]]*(enabled|plugin_enabled)[[:space:]]*=' "${cfg_file}" 2>/dev/null | head -n 1 | sed -E 's/^[[:space:]]*(enabled|plugin_enabled)[[:space:]]*=[[:space:]]*["'\'']?(true|false|TRUE|FALSE)["'\'']?.*$/\2/' | tr '[:upper:]' '[:lower:]' || true)
       if [[ "${existing_en}" == "true" || "${existing_en}" == "false" ]]; then
         plugin_enabled="${existing_en}"
       fi
-      extra_lines=$(grep -Ev '^[[:space:]]*(api_version|customer_id|execute_mutates|allow_tier1_financial_mutates|enabled|plugin_enabled)[[:space:]]*=' "${cfg_file}" 2>/dev/null || true)
+      extra_lines=$(grep -Ev '^[[:space:]]*(api_version|customer_id|execute_mutates|allow_tier1_financial_mutates|allow_account_access_mutates|enabled|plugin_enabled)[[:space:]]*=' "${cfg_file}" 2>/dev/null || true)
     fi
     if [[ -n "${PLUGIN_ENABLED_OPT}" ]]; then
       plugin_enabled="${PLUGIN_ENABLED_OPT}"
@@ -461,6 +527,7 @@ detect_and_seed_api_version() {
       printf 'customer_id = "%s"\n' "${cid}"
       printf 'execute_mutates = %s\n' "${exec_mutates}"
       printf 'allow_tier1_financial_mutates = %s\n' "${tier1_mutates}"
+      printf 'allow_account_access_mutates = %s\n' "${account_access_mutates}"
       printf 'enabled = %s\n' "${plugin_enabled}"
       if [[ -n "${extra_lines}" ]]; then
         printf '%s\n' "${extra_lines}"
@@ -545,6 +612,8 @@ cleanup() {
       fi
     done
   fi
+  # Never leave backed-up OAuth credentials behind in /tmp after a failed update
+  rm -f "${TEMP_CONFIG_DIR}/target_google_ads_yaml" 2>/dev/null || true
   if [[ "${HAS_BACKUP_DATA}" == "true" && -d "${TEMP_CONFIG_DIR}" ]]; then
     echo "WARNING: Update did not complete. Preserved backed-up configuration and data at: ${TEMP_CONFIG_DIR}" >&2
   else
@@ -579,7 +648,7 @@ if [[ "${NO_GIT_PULL}" == "true" ]]; then
   echo "Skipping git pull (--no-git-pull)."
   PULL_SUCCEEDED=true
 else
-  if ! git -C "${PROJECT_DIR_ABS}" -c core.longpaths=true -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false pull; then
+  if ! git -C "${PROJECT_DIR_ABS}" -c core.longpaths=true -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false pull; then
     err "ERROR: Failed to update google-ads-api-developer-assistant repository."
     exit 1
   fi
@@ -599,7 +668,7 @@ for lang in python php ruby java dotnet; do
 
     if [[ ! -d "${source_lib_path}" ]]; then
       echo "Library ${repo_name} not found in repository client_libs. Cloning into ${source_lib_path}..."
-      if ! git -c core.longpaths=true -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false clone --depth 1 "${repo_url}" "${source_lib_path}"; then
+      if ! git -c core.longpaths=true -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false clone --depth 1 "${repo_url}" "${source_lib_path}"; then
         err "ERROR: Failed to clone ${repo_url}"
         exit 1
       fi

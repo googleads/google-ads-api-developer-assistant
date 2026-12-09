@@ -224,12 +224,23 @@ function Merge-FinancialLimits {
         return
     }
     $Overrides = [ordered]@{}
+    $PreservedSections = [System.Collections.Generic.List[string]]::new()
     $CurrentSection = ""
+    $InStructuredSection = $false
     foreach ($RawLine in (Get-Content -LiteralPath $BackupPath -Encoding UTF8)) {
         $Line = ($RawLine -replace '#.*$', '').Trim()
         if (-not $Line) { continue }
         if ($Line -match '^\[([A-Za-z0-9_.]+)\]$') {
             $CurrentSection = $Matches[1]
+            $InStructuredSection = ($CurrentSection -eq "policy" -or $CurrentSection -like "currency.*" -or $CurrentSection -like "customer.*")
+            if ($InStructuredSection) {
+                $PreservedSections.Add("")
+                $PreservedSections.Add("[$CurrentSection]")
+            }
+            continue
+        }
+        if ($InStructuredSection) {
+            $PreservedSections.Add($Line)
             continue
         }
         if ($Line -match '^([A-Za-z0-9_.]+)\s*=\s*(.+)$') {
@@ -238,15 +249,19 @@ function Merge-FinancialLimits {
             if ($CurrentSection -and ($Key -notmatch '\.')) {
                 $Key = "$CurrentSection.$Key"
             }
-            $NumVal = 0.0
-            if ([double]::TryParse($ValStr, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$NumVal)) {
-                if ($NumVal -ne 0.0) {
-                    $Overrides[$Key] = $ValStr
+            if ($ValStr.ToUpperInvariant() -eq "LOCKED") {
+                $Overrides[$Key] = '"LOCKED"'
+            } else {
+                $NumVal = 0.0
+                if ([double]::TryParse($ValStr, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$NumVal)) {
+                    if ($NumVal -ne 0.0) {
+                        $Overrides[$Key] = $ValStr
+                    }
                 }
             }
         }
     }
-    if ($Overrides.Count -eq 0) { return }
+    if ($Overrides.Count -eq 0 -and $PreservedSections.Count -eq 0) { return }
 
     $Applied = @{}
     $UpdatedLines = @(foreach ($RawLine in (Get-Content -LiteralPath $TemplatePath -Encoding UTF8)) {
@@ -269,7 +284,7 @@ function Merge-FinancialLimits {
             $ExtraLines += "$OKey = $($Overrides[$OKey])"
         }
     }
-    $FinalContent = ($UpdatedLines + $ExtraLines) -join "`n"
+    $FinalContent = ($UpdatedLines + $ExtraLines + $PreservedSections.ToArray()) -join "`n"
     if (-not $FinalContent.EndsWith("`n")) {
         $FinalContent += "`n"
     }
@@ -311,7 +326,7 @@ function Update-GitRepo {
                 git branch --set-upstream-to="origin/$DefaultBranch" $DefaultBranch 2>$null | Out-Null
             }
         }
-        git -c core.longpaths=true -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false pull
+        git -c core.longpaths=true -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false pull
         return ($LASTEXITCODE -eq 0)
     }
     finally {
@@ -363,6 +378,7 @@ print(vs[-1] if vs else "")
         $Cid = "12345678"
         $ExecMutates = "false"
         $Tier1Mutates = "false"
+        $AccountAccessMutates = "false"
         $PluginEnabled = "true"
         $ExtraLines = @()
         if (Test-Path -LiteralPath $CfgFile) {
@@ -386,12 +402,15 @@ print(vs[-1] if vs else "")
                 if ($Existing -match '(?mi)^\s*allow_tier1_financial_mutates\s*=\s*["'']?(true|false)["'']?') {
                     $Tier1Mutates = $Matches[1].ToLower()
                 }
+                if ($Existing -match '(?mi)^\s*allow_account_access_mutates\s*=\s*["'']?(true|false)["'']?') {
+                    $AccountAccessMutates = $Matches[1].ToLower()
+                }
                 if ($Existing -match '(?mi)^\s*(?:enabled|plugin_enabled)\s*=\s*["'']?(true|false)["'']?') {
                     $PluginEnabled = $Matches[1].ToLower()
                 }
                 foreach ($RawLine in ($Existing -split "`r?`n")) {
                     if ([string]::IsNullOrWhiteSpace($RawLine)) { continue }
-                    if ($RawLine -notmatch '^\s*(?:api_version|customer_id|execute_mutates|allow_tier1_financial_mutates|enabled|plugin_enabled)\s*=') {
+                    if ($RawLine -notmatch '^\s*(?:api_version|customer_id|execute_mutates|allow_tier1_financial_mutates|allow_account_access_mutates|enabled|plugin_enabled)\s*=') {
                         $ExtraLines += $RawLine
                     }
                 }
@@ -431,7 +450,7 @@ print(vs[-1] if vs else "")
                 }
             }
         }
-        $TomlContent = "api_version = `"$ApiVer`"`ncustomer_id = `"$Cid`"`nexecute_mutates = $ExecMutates`nallow_tier1_financial_mutates = $Tier1Mutates`nenabled = $PluginEnabled`n"
+        $TomlContent = "api_version = `"$ApiVer`"`ncustomer_id = `"$Cid`"`nexecute_mutates = $ExecMutates`nallow_tier1_financial_mutates = $Tier1Mutates`nallow_account_access_mutates = $AccountAccessMutates`nenabled = $PluginEnabled`n"
         if ($ExtraLines.Count -gt 0) {
             $TomlContent += ($ExtraLines -join "`n") + "`n"
         }
@@ -456,7 +475,7 @@ function Write-NoApiVersionWarning {
 }
 
 $ErrorActionPreference = "Stop"
-$env:GIT_CONFIG_PARAMETERS = "'maintenance.auto=false' 'gc.auto=0' 'gc.autoDetach=false'"
+$env:GIT_CONFIG_PARAMETERS = "'maintenance.auto=false' 'gc.auto=0' 'gc.autoDetach=false' 'core.hooksPath=/dev/null' 'core.fsmonitor=false' 'core.symlinks=false'"
 
 # --- Dependency Check ---
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -556,7 +575,7 @@ try {
         Write-Host "Skipping git pull (-NoGitPull)."
         $PullSucceeded = $true
     } else {
-        git -C $ProjectDirAbs -c core.longpaths=true -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false pull
+        git -C $ProjectDirAbs -c core.longpaths=true -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false pull
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to update google-ads-api-developer-assistant repository."
         }
@@ -594,7 +613,7 @@ try {
 
             if (-not (Test-Path -LiteralPath $SourceLibPath)) {
                 Write-Host "Library $RepoName not found in repository client_libs. Cloning into $SourceLibPath..."
-                git -c core.longpaths=true -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false clone --depth 1 $RepoUrl $SourceLibPath
+                git -c core.longpaths=true -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.symlinks=false -c maintenance.auto=false -c gc.auto=0 -c gc.autoDetach=false clone --depth 1 $RepoUrl $SourceLibPath
                 if ($LASTEXITCODE -ne 0) {
                     throw "Failed to clone $RepoUrl"
                 }
@@ -954,6 +973,7 @@ finally {
         }
     }
     elseif (Test-Path -LiteralPath $TempConfigDir) {
+        Remove-Item -Force -LiteralPath (Join-Path $TempConfigDir "target_google_ads_yaml") -ErrorAction SilentlyContinue
         Write-Warning "Update did not complete. Preserved backed-up configuration and data at: $TempConfigDir"
     }
 }

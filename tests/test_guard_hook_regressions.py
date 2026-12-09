@@ -560,8 +560,8 @@ def test_claude_hooks_json_layout() -> None:
     matchers = {entry.get("matcher") for entry in hooks["PreToolUse"]}
     assert matchers == {
         "Bash",
-        "Write|Edit|MultiEdit",
-        "Read|Grep",
+        "Write|Edit|MultiEdit|NotebookEdit",
+        "Read|Grep|Glob",
         "mcp__(?:plugin_google-ads-api-developer-assistant_)?google-ads-api-assistant__(prepare_mutation|execute_mutation|create_account|create_campaign|create_ad_group|create_ad)",
     }
     assert hooks["PostToolUseFailure"][0]["matcher"] == "Bash"

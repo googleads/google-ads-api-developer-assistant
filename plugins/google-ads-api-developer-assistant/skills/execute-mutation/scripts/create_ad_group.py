@@ -183,7 +183,7 @@ def create_ad_group(
     api_version: Optional[str] = None,
     ad_group_name: Optional[str] = None,
     cpc_bid_micros: Optional[int] = None,
-    status: str = "ENABLED",
+    status: str = "PAUSED",
     ad_group_type: str = "SEARCH_STANDARD",
     validate_only: bool = True,
     client: Optional[Any] = None,
@@ -247,7 +247,7 @@ def create_ad_group(
         )
         sys.exit(1)
 
-    status_upper = str(status or "ENABLED").strip().upper()
+    status_upper = str(status or "PAUSED").strip().upper()
     if status_upper == "REMOVED":
         print(
             "Error: BLOCKED BY DELETION PROHIBITION: Setting ad group status "
@@ -449,8 +449,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--status",
-        default="ENABLED",
-        help="Initial ad group status (ENABLED or PAUSED, default: ENABLED).",
+        default="PAUSED",
+        help="Initial ad group status (PAUSED or ENABLED, default: PAUSED).",
     )
     parser.add_argument(
         "--ad-group-type",

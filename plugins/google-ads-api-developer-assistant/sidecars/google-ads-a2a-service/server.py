@@ -425,16 +425,20 @@ def get_effective_api_version(
     5. Interactive TTY prompt (only when allow_interactive=True).
     """
     if payload and payload.get("api_version"):
-        ver = str(payload.get("api_version")).strip()
-        if not ver.startswith("v") and ver.isdigit():
-            ver = f"v{ver}"
-        return ver
+        ver = str(payload.get("api_version")).strip().lower()
+        if not re.fullmatch(r"v?\d+", ver):
+            raise ValueError(
+                f"Invalid Google Ads API version {payload.get('api_version')!r}: expected 'vN'."
+            )
+        return f"v{int(ver.lstrip('v'))}"
 
-    env_version = os.environ.get("GOOGLE_ADS_API_VERSION", "").strip()
+    env_version = os.environ.get("GOOGLE_ADS_API_VERSION", "").strip().lower()
     if env_version:
-        if not env_version.startswith("v") and env_version.isdigit():
-            env_version = f"v{env_version}"
-        return env_version
+        if not re.fullmatch(r"v?\d+", env_version):
+            raise ValueError(
+                f"Invalid GOOGLE_ADS_API_VERSION {env_version!r}: expected 'vN'."
+            )
+        return f"v{int(env_version.lstrip('v'))}"
 
     local_base_dir = os.path.dirname(os.path.abspath(__file__))
     env_plugin_roots = [
@@ -1955,6 +1959,50 @@ class A2AHandler(BaseHTTPRequestHandler):
         if receipt_tier is None:
             # Fail closed: an unclassifiable receipt is treated as Tier 1.
             receipt_tier = 1
+        receipt_ato = receipt.get("ato_escalation")
+        is_tier0_receipt = receipt_tier == 0 or (
+            isinstance(receipt_ato, dict) and bool(receipt_ato.get("is_ato_risk"))
+        )
+        if is_tier0_receipt and (
+            not hasattr(mod, "is_account_access_mutates_enabled")
+            or not mod.is_account_access_mutates_enabled()
+            or tier_error
+        ):
+            blocked_iso = datetime.now(timezone.utc).isoformat()
+            t0_err = (
+                "EXECUTE_MUTATION blocked (TIER 0 ACCOUNT ACCESS POSTURE): "
+                "Account access, user invitation, and account/manager/product linking "
+                "services are read-only by default even when execute_mutates = true. "
+                "Set 'allow_account_access_mutates = true' in config/assistant_config "
+                "to enable live Tier 0 writes."
+            )
+            mod.append_mutation_audit_log(
+                phase="EXECUTE",
+                status="BLOCKED_TIER0_ACCOUNT_ACCESS_POSTURE",
+                customer_id=str(receipt.get("customer_id", "")),
+                operation_summary=str(receipt.get("operation_summary", "")),
+                before_state=str(receipt.get("before_state", "")),
+                after_state=str(receipt.get("after_state", "")),
+                consequences=[t0_err],
+                reversibility=str(receipt.get("reversibility", "REVERSIBLE")),
+                script_path=script_path,
+                script_sha256=str(receipt.get("script_sha256", "")),
+                validate_only=False,
+                request_sent_at_iso=blocked_iso,
+                response_received_at_iso=blocked_iso,
+                duration_ms=0.0,
+                exit_code=2,
+                stdout="",
+                stderr=t0_err,
+                command=["A2A:EXECUTE_MUTATION"],
+                receipt=receipt,
+            )
+            return {
+                "task_id": task_id,
+                "status": "HITL_BLOCKED",
+                "destructive_hint": True,
+                "error": t0_err,
+            }
         if receipt_tier == 1 and (
             not hasattr(mod, "is_tier1_financial_mutates_enabled")
             or not mod.is_tier1_financial_mutates_enabled()
@@ -2404,14 +2452,49 @@ class A2AHandler(BaseHTTPRequestHandler):
                         run_mod,
                     )
 
-        # Enforce Tier 1 Financial Services read-only default posture
+        # Enforce Tier 0 Account Access & Tier 1 Financial Services read-only default posture
         classify_fn = getattr(run_mod, "classify_mutation", None)
+        tier0_fn = getattr(run_mod, "is_account_access_mutates_enabled", None)
         tier1_fn = getattr(run_mod, "is_tier1_financial_mutates_enabled", None)
         if callable(classify_fn) and not isinstance(classify_fn, unittest.mock.MagicMock):
             cls_info = classify_fn(
                 operation_summary=operation_summary,
                 rpc_calls=financial_rpc_calls,
             )
+            if int(cls_info.get("tier_number", 3)) == 0 and (
+                not callable(tier0_fn)
+                or (
+                    not isinstance(tier0_fn, unittest.mock.MagicMock)
+                    and not tier0_fn()
+                )
+            ):
+                t0_err = (
+                    "Live execution blocked (TIER 0 ACCOUNT ACCESS POSTURE): "
+                    "Account access, user invitation, and account/manager/product linking "
+                    "services are read-only by default even when execute_mutates = true. "
+                    "Set 'allow_account_access_mutates = true' in config/assistant_config "
+                    "to enable live Tier 0 writes."
+                )
+                self._record_live_audit(
+                    run_mod,
+                    status="BLOCKED_TIER0_ACCOUNT_ACCESS_POSTURE",
+                    customer_id=effective_cid,
+                    operation_summary=operation_summary or "A2A:CREATE",
+                    after_state="BLOCKED",
+                    consequences=[t0_err],
+                    exit_code=2,
+                    stderr=t0_err,
+                    command=[f"A2A:{operation_summary or 'CREATE'}"],
+                )
+                return (
+                    {
+                        "task_id": task_id,
+                        "status": "HITL_BLOCKED",
+                        "destructive_hint": True,
+                        "error": t0_err,
+                    },
+                    run_mod,
+                )
             if int(cls_info.get("tier_number", 3)) == 1 and (
                 not callable(tier1_fn)
                 or (
@@ -2837,9 +2920,9 @@ class A2AHandler(BaseHTTPRequestHandler):
             ),
         }
 
-        fin_calls: Optional[list[dict[str, Any]]] = None
+        fin_calls: list[dict[str, Any]] = []
         if not clean_budget_rn:
-            fin_calls = [
+            fin_calls.append(
                 {
                     "service": "CampaignBudgetService",
                     "method": "mutate_campaign_budgets",
@@ -2848,7 +2931,29 @@ class A2AHandler(BaseHTTPRequestHandler):
                         "operations": [{"create": {"amount_micros": budget_micros}}],
                     },
                 }
-            ]
+            )
+        camp_create_obj: dict[str, Any] = {
+            "status": create_params["status"],
+            "advertising_channel_type": create_params["advertising_channel_type"],
+        }
+        if clean_budget_rn:
+            camp_create_obj["campaign_budget"] = clean_budget_rn
+        if create_params["advertising_channel_type"] not in (
+            "SEARCH",
+            "DISPLAY",
+            "SHOPPING",
+        ):
+            camp_create_obj["maximize_conversions"] = {}
+        fin_calls.append(
+            {
+                "service": "CampaignService",
+                "method": "mutate_campaigns",
+                "request_payload": {
+                    "customer_id": cust_id_raw,
+                    "operations": [{"create": camp_create_obj}],
+                },
+            }
+        )
 
         gate_error, run_mod = self._check_live_execution_gate(
             task_id,
