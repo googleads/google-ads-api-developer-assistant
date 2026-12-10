@@ -256,7 +256,17 @@ def test_env_beats_assistant_config_and_is_normalized(sandbox, rel):
 
 
 @pytest.mark.parametrize("rel", sorted(RESOLVER_SCRIPTS))
-@pytest.mark.parametrize("bad", ["latest", "../../x", f"{CURRENT_API_VERSION}beta"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param("latest", id="reject_symbolic_version"),
+        pytest.param("../../x", id="reject_path_traversal_version"),
+        pytest.param(
+            f"{CURRENT_API_VERSION}invalid",
+            id="reject_invalid_version_suffix",
+        ),
+    ],
+)
 def test_invalid_env_value_rejected(sandbox, rel, bad):
     _add_client_libs(sandbox, offset_api_version(5))
     result = _resolve(sandbox, rel, env={"GOOGLE_ADS_API_VERSION": bad})

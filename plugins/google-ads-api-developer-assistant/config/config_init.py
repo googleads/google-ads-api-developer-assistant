@@ -985,7 +985,7 @@ def validate_api_version(value: str) -> str:
     """Validates a Google Ads API version string and returns it normalized as 'vN'.
 
     Accepts 'vN' or 'N' (surrounding whitespace is stripped). Raises ValueError for
-    anything else (e.g. 'latest', '../../x', 'vNbeta') so unvalidated values never
+    anything else (e.g. 'latest', '../../x', 'vNinvalid') so unvalidated values never
     reach path joins or get persisted to assistant_config.
     """
     if not isinstance(value, str):

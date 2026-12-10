@@ -777,13 +777,22 @@ def test_validate_api_version_accepts(value: str, expected: str) -> None:
 @pytest.mark.parametrize(
     "value",
     [
-        "latest",
-        "../../x",
-        f"{CURRENT_API_VERSION}beta",
-        "",
-        "v",
-        f"{CURRENT_API_NUMBER}.1",
-        f"{CURRENT_API_VERSION}/../x",
+        pytest.param("latest", id="reject_symbolic_version"),
+        pytest.param("../../x", id="reject_path_traversal_version"),
+        pytest.param(
+            f"{CURRENT_API_VERSION}invalid",
+            id="reject_invalid_version_suffix",
+        ),
+        pytest.param("", id="reject_empty_version"),
+        pytest.param("v", id="reject_missing_version_digits"),
+        pytest.param(
+            f"{CURRENT_API_NUMBER}.1",
+            id="reject_minor_version_decimal",
+        ),
+        pytest.param(
+            f"{CURRENT_API_VERSION}/../x",
+            id="reject_nested_path_traversal_version",
+        ),
     ],
 )
 def test_validate_api_version_rejects(value: str) -> None:
