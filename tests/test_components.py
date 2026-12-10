@@ -2123,6 +2123,62 @@ class TestPerformanceRegressions:
         res_disk = inspect_object.get_available_types("v99")
         assert res_disk == res1
 
+    def test_inspect_object_cache_invalidates_on_in_place_minor_release(
+        self, tmp_path, monkeypatch
+    ):
+        """Adding new proto types inside */types without modifying v_dir mtime must invalidate caches."""
+        import os
+        import tempfile
+
+        fake_lib_root = tmp_path / "client_libs" / "google-ads-python"
+        v_dir = fake_lib_root / "google" / "ads" / "googleads" / "v99"
+        enums_dir = v_dir / "enums" / "types"
+        resources_dir = v_dir / "resources" / "types"
+        enums_dir.mkdir(parents=True)
+        resources_dir.mkdir(parents=True)
+        (enums_dir / "existing_enum.py").write_text(
+            "class ExistingEnum:\n    pass\n", encoding="utf-8"
+        )
+
+        # Pin top-level v_dir mtime far in the past so only subdir mtime changes.
+        old_ts = 1_700_000_000.0
+        os.utime(v_dir, (old_ts, old_ts))
+        os.utime(enums_dir, (old_ts, old_ts))
+        os.utime(resources_dir, (old_ts, old_ts))
+
+        monkeypatch.setattr(
+            inspect_object.os.path, "expanduser", lambda p: str(fake_lib_root)
+        )
+        monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+        inspect_object._AVAILABLE_TYPES_CACHE.clear()
+
+        first = inspect_object.get_available_types("v99")
+        assert "ExistingEnum" in first
+        assert "NewMinorReleaseEnum" not in first
+
+        # Simulate an in-place minor API update adding new enum/resource files
+        # while top-level v_dir mtime remains unchanged.
+        (enums_dir / "new_minor_enum.py").write_text(
+            "class NewMinorReleaseEnum:\n    pass\n", encoding="utf-8"
+        )
+        (resources_dir / "new_minor_view.py").write_text(
+            "class NewMinorReleaseView:\n    pass\n", encoding="utf-8"
+        )
+        new_ts = old_ts + 5000.0
+        os.utime(enums_dir, (new_ts, new_ts))
+        os.utime(resources_dir, (new_ts, new_ts))
+        os.utime(v_dir, (old_ts, old_ts))
+
+        # Both in-memory and disk caches must miss and discover the new types.
+        refreshed = inspect_object.get_available_types("v99")
+        assert "NewMinorReleaseEnum" in refreshed
+        assert "NewMinorReleaseView" in refreshed
+
+        inspect_object._AVAILABLE_TYPES_CACHE.clear()
+        refreshed_disk = inspect_object.get_available_types("v99")
+        assert "NewMinorReleaseEnum" in refreshed_disk
+        assert "NewMinorReleaseView" in refreshed_disk
+
     def test_sync_client_libs_parallel_github_fetches(self, tmp_path, monkeypatch):
         import threading
         import time

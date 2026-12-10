@@ -123,9 +123,16 @@ _NON_VALIDATE_ONLY_MUTATION_METHODS = frozenset({
     "create_account_link",
     "create_data_link",
     "update_data_link",
+    "remove_data_link",
     "create_product_link",
     "create_product_link_invitation",
     "update_product_link_invitation",
+    "remove_product_link_invitation",
+    "create_you_tube_video_upload",
+    "update_you_tube_video_upload",
+    "remove_you_tube_video_upload",
+    "remove_automatically_created_assets",
+    "remove_campaign_automatically_created_asset",
     "start_identity_verification",
     "enable_p_max_brand_guidelines",
     "resolve_multi_party_auth_review",
@@ -136,6 +143,7 @@ _FINANCIAL_SERVICES = frozenset({
     "billingsetupservice",
     "accountbudgetproposalservice",
     "campaignbudgetservice",
+    "customerbudgetnetworksettingservice",
     "biddingstrategyservice",
     "biddingseasonalityadjustmentservice",
     "biddingdataexclusionservice",
@@ -162,6 +170,7 @@ _FINANCIAL_METHODS = frozenset({
     "mutate_billing_setup",
     "mutate_account_budget_proposal",
     "mutate_campaign_budgets",
+    "mutate_customer_budget_network_setting",
     "mutate_bidding_strategies",
     "mutate_bidding_seasonality_adjustments",
     "mutate_bidding_data_exclusions",
@@ -201,6 +210,11 @@ _FINANCIAL_PAYLOAD_KEYS = frozenset({
     "approved_spending_limit_micros",
     "campaign_budget",
     "campaign_budget_operation",
+    "customer_budget_network_setting",
+    "customer_budget_network_setting_operation",
+    "budget_network_settings",
+    "budget_caps",
+    "cap_percent_millis",
     "account_budget_proposal",
     "billing_setup",
     "payments_account",
@@ -216,6 +230,7 @@ _FINANCIAL_PAYLOAD_KEYS = frozenset({
     "manual_cpa_bid_micros",
     "target_cpa_bid_micros",
     "target_roas",
+    "target_roas_tolerance_percent_millis",
     "cpc_bid_ceiling_micros",
     "cpc_bid_floor_micros",
     "percent_cpc_bid_micros",
@@ -270,7 +285,7 @@ _FINANCIAL_PAYLOAD_KEYS = frozenset({
 _FINANCIAL_SUMMARY_RE = re.compile(
     r"(?i)(?:"
     r"billing[_\s]*setup|payments[_\s]*account|account[_\s]*budget|"
-    r"campaign[_\s]*budget|\bbudget(?:s|ing)?\b|"
+    r"campaign[_\s]*budget|budget[_\s]*network[_\s]*setting|\bbudget(?:s|ing)?\b|"
     r"bidding[_\s]*(?:strategy|strategies|seasonality|data[_\s]*exclusion)|"
     r"bid[_\s]*modifier|\b(?:cpc|cpm|cpv|cpa)[_\s]*bid|"
     r"target[_\s]*(?:cpa|roas|cpm|spend)|"
@@ -334,6 +349,7 @@ _TIER_1_SERVICE_CATEGORIES: Dict[str, str] = {
     "account_budget_proposal_service": "Budgeting & Billing",
     "billing_setup_service": "Budgeting & Billing",
     "campaign_budget_service": "Budgeting & Billing",
+    "customer_budget_network_setting_service": "Budgeting & Billing",
     "bidding_strategy_service": "Budgeting & Billing",
     "bidding_seasonality_adjustment_service": "Budgeting & Billing",
     "bidding_data_exclusion_service": "Budgeting & Billing",
@@ -1220,7 +1236,9 @@ def extract_payload_bound_facts(
                     digits = re.sub(r"\D+", "", str(v))
                     if digits and digits not in customer_ids:
                         customer_ids.append(digits)
-                elif kl == "resource_name" and isinstance(v, str):
+                elif kl in ("resource_name", "multi_party_auth_review") and isinstance(
+                    v, str
+                ):
                     m = _RESOURCE_CID_RE.search(v)
                     if m and m.group(1) not in customer_ids:
                         customer_ids.append(m.group(1))

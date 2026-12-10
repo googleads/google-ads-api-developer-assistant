@@ -24,6 +24,7 @@ Use this skill when investigating offline conversion upload failures, validating
    GADS_DIR="${CLAUDE_PLUGIN_ROOT:-${GOOGLE_ADS_ASSISTANT_DIR:-}}"; if [ -z "$GADS_DIR" ]; then GADS_DIR="$HOME/.gemini/config/plugins/google-ads-api-developer-assistant"; if [ -n "${CLAUDECODE:-}" ] || [ ! -d "$GADS_DIR" ]; then GADS_DIR="$HOME/.claude/plugins/google-ads-assistant-local/plugins/google-ads-api-developer-assistant"; fi; fi
    python3 "$GADS_DIR/skills/troubleshoot-conversions/scripts/validate_conversion_upload.py" --csv_path <path_to_csv>
    ```
+   - **PII Normalization Before SHA-256 Hashing:** `hashed_email` must be lowercased with all whitespace removed; for `gmail.com` or `googlemail.com`, also remove `.` characters and any `+...` alias suffix from the username before SHA-256 hashing. `hashed_phone_number` must be normalized to strict E.164 format (`+[country_code][subscriber_number]`, `^\+[1-9]\d{6,14}$`) before SHA-256 hashing.
 
 3. **Retrieve Recent GCLIDs:**
    ```bash

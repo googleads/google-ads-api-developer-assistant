@@ -2935,6 +2935,9 @@ def test_real_v26_financial_protobuf_requests_serialization_sha256_and_intercept
         conversion_value_rule_service = importlib.import_module(
             f"{svc_types_pkg}.conversion_value_rule_service"
         )
+        customer_budget_network_setting_service = importlib.import_module(
+            f"{svc_types_pkg}.customer_budget_network_setting_service"
+        )
         customer_service = importlib.import_module(
             f"{svc_types_pkg}.customer_service"
         )
@@ -2950,8 +2953,14 @@ def test_real_v26_financial_protobuf_requests_serialization_sha256_and_intercept
         local_services_lead_service = importlib.import_module(
             f"{svc_types_pkg}.local_services_lead_service"
         )
+        multi_party_auth_review_service = importlib.import_module(
+            f"{svc_types_pkg}.multi_party_auth_review_service"
+        )
         reservation_service = importlib.import_module(
             f"{svc_types_pkg}.reservation_service"
+        )
+        youtube_video_upload_service = importlib.import_module(
+            f"{svc_types_pkg}.youtube_video_upload_service"
         )
     except ImportError as exc:
         _unavailable(f"Google Ads Python {sdk_ver} SDK service types could not be imported: {exc}")
@@ -2964,8 +2973,13 @@ def test_real_v26_financial_protobuf_requests_serialization_sha256_and_intercept
         ("book_campaigns", reservation_service.BookCampaignsRequest, False),
         ("apply_incentive", incentive_service.ApplyIncentiveRequest, False),
         ("provide_lead_feedback", local_services_lead_service.ProvideLeadFeedbackRequest, False),
+        ("resolve_multi_party_auth_review", multi_party_auth_review_service.ResolveMultiPartyAuthReviewRequest, False),
+        ("create_you_tube_video_upload", youtube_video_upload_service.CreateYouTubeVideoUploadRequest, False),
+        ("update_you_tube_video_upload", youtube_video_upload_service.UpdateYouTubeVideoUploadRequest, False),
+        ("remove_you_tube_video_upload", youtube_video_upload_service.RemoveYouTubeVideoUploadRequest, False),
         ("mutate_account_budget_proposal", account_budget_proposal_service.MutateAccountBudgetProposalRequest, True),
         ("mutate_campaign_budgets", campaign_budget_service.MutateCampaignBudgetsRequest, True),
+        ("mutate_customer_budget_network_setting", customer_budget_network_setting_service.MutateCustomerBudgetNetworkSettingRequest, True),
         ("create_customer_client", customer_service.CreateCustomerClientRequest, True),
         ("mutate_bidding_strategies", bidding_strategy_service.MutateBiddingStrategiesRequest, True),
         ("mutate_bidding_seasonality_adjustments", bidding_seasonality_adjustment_service.MutateBiddingSeasonalityAdjustmentsRequest, True),
@@ -5622,6 +5636,145 @@ def test_tier1_posture_classification_payload_drift_ato_and_reject_lifecycle(
     assert "BLOCKED_TIER1_READONLY_POSTURE" in audit_statuses
     assert "BLOCKED_SHA256_MISMATCH" in audit_statuses
     assert audit_statuses.count("HUMAN_REJECTED") >= 2
+
+
+def test_current_api_service_catalog_tier1_budget_network_lsa_and_mpa_batch(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verifies CustomerBudgetNetworkSettingService Tier 1 classification, LocalServicesEligibilityService Tier 4 allow, batched MPA review, and YouTubeVideoUpload dry-run block."""
+    from config import config_init
+
+    run_mutation = _load_run_mutation_module()
+
+    # 1. CustomerBudgetNetworkSettingService direct + GoogleAdsService inner-op elevation -> Tier 1
+    direct_call = [
+        {
+            "service": "CustomerBudgetNetworkSettingService",
+            "method": "mutate_customer_budget_network_setting",
+            "request_payload": {
+                "customer_id": "1234567890",
+                "operation": {
+                    "update": {
+                        "resource_name": "customers/1234567890/customerBudgetNetworkSettings",
+                        "budget_network_settings": {
+                            "settings": [
+                                {
+                                    "advertising_channel_type": "SEARCH",
+                                    "budget_caps": [
+                                        {"network_channel": "SEARCH_PARTNERS", "cap_percent_millis": 50000}
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                },
+            },
+        }
+    ]
+    cls_direct = run_mutation.classify_mutation(rpc_calls=direct_call)
+    assert cls_direct["tier_number"] == 1
+    assert cls_direct["classification_tier"] == "Tier 1"
+    assert cls_direct["classification_category"] == "Budgeting & Billing"
+    assert cls_direct["is_unclassified"] is False
+    assert run_mutation.is_financial_mutation(rpc_calls=direct_call) is True
+    assert config_init._is_financial_receipt_for_hook({"dry_run_rpc_calls": direct_call}) is True
+
+    inner_call = [
+        {
+            "service": "GoogleAdsService",
+            "method": "mutate",
+            "request_payload": {
+                "customer_id": "1234567890",
+                "mutate_operations": [
+                    {
+                        "customer_budget_network_setting_operation": {
+                            "update": {
+                                "resource_name": "customers/1234567890/customerBudgetNetworkSettings",
+                            }
+                        }
+                    }
+                ],
+            },
+        }
+    ]
+    cls_inner = run_mutation.classify_mutation(rpc_calls=inner_call)
+    assert cls_inner["tier_number"] == 1
+    assert cls_inner["elevated_from_inner_op"] is True
+    assert run_mutation.is_financial_mutation(rpc_calls=inner_call) is True
+
+    # 2. LocalServicesEligibilityService is strictly read-only (Tier 4 autonomous allow)
+    lsa_script = tmp_path / "check_lsa_elig.py"
+    lsa_script.write_text(
+        "svc.check_local_services_eligibility(request=req)\n", encoding="utf-8"
+    )
+    dec_lsa, reason_lsa = config_init.evaluate_mutation_guard(
+        f'python3 "{lsa_script}"', workspace_cwd=str(tmp_path)
+    )
+    assert dec_lsa == "allow", f"Expected Tier 4 allow, got {dec_lsa}: {reason_lsa}"
+
+    # 3. Batched ResolveMultiPartyAuthReviewRequest (multiple ops) -> Tier 0 + ATO risk + CID extraction
+    mpa_call = [
+        {
+            "service": "MultiPartyAuthReviewService",
+            "method": "resolve_multi_party_auth_review",
+            "request_payload": {
+                "customer_id": "1234567890",
+                "operations": [
+                    {
+                        "multi_party_auth_review": f"customers/1234567890/multiPartyAuthReviews/{i}",
+                        "new_status": "APPROVED",
+                    }
+                    for i in range(1, 6)
+                ],
+            },
+        }
+    ]
+    cls_mpa = run_mutation.classify_mutation(rpc_calls=mpa_call)
+    assert cls_mpa["tier_number"] == 0
+    ato_mpa = run_mutation.extract_ato_escalation_details(rpc_calls=mpa_call)
+    assert ato_mpa["is_ato_risk"] is True
+    assert "multi_party_auth_review_service" in ato_mpa["services"]
+    facts_mpa = run_mutation.extract_payload_bound_facts(
+        rpc_calls=[
+            {
+                "service": "MultiPartyAuthReviewService",
+                "method": "resolve_multi_party_auth_review",
+                "request_payload": {
+                    "operations": [
+                        {
+                            "multi_party_auth_review": "customers/9876543210/multiPartyAuthReviews/1",
+                            "new_status": "APPROVED",
+                        }
+                    ]
+                },
+            }
+        ],
+        cli_customer_id="1234567890",
+    )
+    assert facts_mpa["customer_id_mismatch"] is True
+    assert "9876543210" in facts_mpa["payload_customer_ids"]
+
+    # 4. YouTubeVideoUploadService non-validate_only methods blocked in dry-run even with dict validate_only=True
+    class _FakeYouTubeUploadSvc:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def create_you_tube_video_upload(self, request: Any = None) -> dict[str, Any]:
+            self.calls += 1
+            return {"resource_name": "customers/1234567890/youTubeVideoUploads/1"}
+
+    monkeypatch.setenv("GOOGLE_ADS_EXECUTE_MUTATES", "execute_mutates = true")
+    yt_svc = _FakeYouTubeUploadSvc()
+    yt_captured: list[dict[str, Any]] = []
+    wrapped_yt = run_mutation._wrap_service_for_audit(
+        yt_svc, "YouTubeVideoUploadService", yt_captured, dry_run_mode=True
+    )
+    with pytest.raises(PermissionError, match="does not support validate_only=True"):
+        wrapped_yt.create_you_tube_video_upload(
+            request={"customer_id": "1234567890", "validate_only": True}
+        )
+    assert yt_svc.calls == 0
+
 
 
 

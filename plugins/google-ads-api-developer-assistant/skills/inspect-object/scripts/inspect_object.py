@@ -250,6 +250,38 @@ def check_version_parity() -> None:
 _CLASS_DEF_RE = re.compile(r"^class\s+([A-Za-z0-9_]+)\b", re.MULTILINE)
 _NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]")
 _AVAILABLE_TYPES_CACHE: dict[tuple[str, float], dict[str, str]] = {}
+_PROTO_TYPES_SUBDIRS = (
+    ("common", "types"),
+    ("enums", "types"),
+    ("errors", "types"),
+    ("resources", "types"),
+    ("services", "types"),
+)
+
+
+def _compute_types_dir_stamp(v_dir: str) -> float:
+    """Returns max mtime across v_dir, proto type subdirs, and SDK metadata.
+
+    In-place minor API updates add or update files under ``<v_dir>/*/types``
+    and package metadata without modifying the top-level ``<v_dir>`` directory
+    mtime. Checking these fixed paths avoids globbing on warm cache hits while
+    invalidating caches cleanly across minor releases.
+    """
+    mtimes: list[float] = []
+    candidates = [
+        v_dir,
+        *(os.path.join(v_dir, *parts) for parts in _PROTO_TYPES_SUBDIRS),
+        os.path.abspath(os.path.join(v_dir, "..", "version.py")),
+        os.path.abspath(
+            os.path.join(v_dir, "..", "..", "..", "..", "pyproject.toml")
+        ),
+    ]
+    for path in candidates:
+        try:
+            mtimes.append(os.path.getmtime(path))
+        except OSError:
+            continue
+    return round(max(mtimes), 3) if mtimes else 0.0
 
 
 def get_available_types(api_version: str) -> dict[str, str]:
@@ -294,10 +326,7 @@ def get_available_types(api_version: str) -> dict[str, str]:
     if not v_dir:
         return type_map
 
-    try:
-        dir_mtime = round(os.path.getmtime(v_dir), 3)
-    except OSError:
-        dir_mtime = 0.0
+    dir_mtime = _compute_types_dir_stamp(v_dir)
 
     cache_key = (v_dir, dir_mtime)
     if cache_key in _AVAILABLE_TYPES_CACHE:

@@ -3003,6 +3003,7 @@ _HOOK_FINANCIAL_SERVICES = frozenset({
     "billingsetupservice",
     "accountbudgetproposalservice",
     "campaignbudgetservice",
+    "customerbudgetnetworksettingservice",
     "biddingstrategyservice",
     "biddingseasonalityadjustmentservice",
     "biddingdataexclusionservice",
@@ -3029,6 +3030,7 @@ _HOOK_FINANCIAL_METHODS = frozenset({
     "mutate_billing_setup",
     "mutate_account_budget_proposal",
     "mutate_campaign_budgets",
+    "mutate_customer_budget_network_setting",
     "mutate_bidding_strategies",
     "mutate_bidding_seasonality_adjustments",
     "mutate_bidding_data_exclusions",
@@ -3068,6 +3070,11 @@ _HOOK_FINANCIAL_PAYLOAD_KEYS = frozenset({
     "approved_spending_limit_micros",
     "campaign_budget",
     "campaign_budget_operation",
+    "customer_budget_network_setting",
+    "customer_budget_network_setting_operation",
+    "budget_network_settings",
+    "budget_caps",
+    "cap_percent_millis",
     "account_budget_proposal",
     "billing_setup",
     "payments_account",
@@ -3083,6 +3090,7 @@ _HOOK_FINANCIAL_PAYLOAD_KEYS = frozenset({
     "manual_cpa_bid_micros",
     "target_cpa_bid_micros",
     "target_roas",
+    "target_roas_tolerance_percent_millis",
     "cpc_bid_ceiling_micros",
     "cpc_bid_floor_micros",
     "percent_cpc_bid_micros",
@@ -3137,7 +3145,7 @@ _HOOK_FINANCIAL_PAYLOAD_KEYS = frozenset({
 _HOOK_FINANCIAL_SUMMARY_RE = re.compile(
     r"(?i)(?:"
     r"billing[_\s]*setup|payments[_\s]*account|account[_\s]*budget|"
-    r"campaign[_\s]*budget|\bbudget(?:s|ing)?\b|"
+    r"campaign[_\s]*budget|budget[_\s]*network[_\s]*setting|\bbudget(?:s|ing)?\b|"
     r"bidding[_\s]*(?:strategy|strategies|seasonality|data[_\s]*exclusion)|"
     r"bid[_\s]*modifier|\b(?:cpc|cpm|cpv|cpa)[_\s]*bid|target[_\s]*(?:cpa|roas|cpm|spend)|"
     r"maximize[_\s]*conversion[_\s]*value|"

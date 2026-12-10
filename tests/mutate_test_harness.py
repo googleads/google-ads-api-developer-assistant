@@ -164,6 +164,7 @@ FINANCIAL_SERVICES = frozenset({
     "ConversionUploadService",
     "ConversionValueRuleService",
     "ConversionValueRuleSetService",
+    "CustomerBudgetNetworkSettingService",
     "CustomerLifecycleGoalService",
     "ExperimentArmService",
     "ExperimentService",
@@ -2779,6 +2780,11 @@ def _populate_operation_for_success(
         )
     elif svc == "RemarketingActionService":
         op.create.name = f"Harness RemarketingAction {tag}"
+    elif svc == "CustomerBudgetNetworkSettingService":
+        op.update.resource_name = (
+            f"customers/{cid}/customerBudgetNetworkSettings"
+        )
+        op.update_mask.paths.append("budget_network_settings")
     elif svc == "SmartCampaignSettingService":
         op.update.resource_name = (
             f"customers/{cid}/smartCampaignSettings/{camp_rn.split('/')[-1]}"

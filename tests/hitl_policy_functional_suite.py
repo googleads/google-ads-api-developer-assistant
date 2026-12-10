@@ -130,7 +130,7 @@ SIDECAR_MOD = _load_sidecar_module()
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # ==============================================================================
-# Policy 4-Tier 111-Service Catalog (Post MCP Policy HITL §4.1–§4.4)
+# Policy 4-Tier Service Catalog (Post MCP Policy HITL §4.1–§4.4)
 # ==============================================================================
 
 TIER_1_FINANCIAL_SERVICES: tuple[str, ...] = (
@@ -140,6 +140,7 @@ TIER_1_FINANCIAL_SERVICES: tuple[str, ...] = (
     "bidding_strategy_service",
     "billing_setup_service",
     "campaign_budget_service",
+    "customer_budget_network_setting_service",
 )
 
 TIER_2_CATEGORIES: dict[str, tuple[str, ...]] = {
@@ -212,6 +213,7 @@ TIER_3_CATEGORIES: dict[str, tuple[str, ...]] = {
         "customer_client_link_service",
         "customer_manager_link_service",
         "data_link_service",
+        "multi_party_auth_review_service",
         "product_link_invitation_service",
         "product_link_service",
         "third_party_app_analytics_link_service",
@@ -273,6 +275,7 @@ TIER_4_READ_ONLY_SERVICES: tuple[str, ...] = (
     "invoice_service",
     "keyword_plan_idea_service",
     "keyword_theme_constant_service",
+    "local_services_eligibility_service",
     "payments_account_service",
     "reach_plan_service",
     "shareable_preview_service",
@@ -1639,7 +1642,10 @@ def _build_all_tests() -> list[FunctionalTestSpec]:
                 "default without an explicit Account Owner Tier 1 override when execute_mutates=true: "
                 f"{', '.join(unblocked_tier1)}"
             )
-        return "All 6 Tier 1 Financial Services enforced separate Account Owner override posture."
+        return (
+            f"All {len(TIER_1_FINANCIAL_SERVICES)} Tier 1 Financial Services "
+            "enforced separate Account Owner override posture."
+        )
 
     # --------------------------------------------------------------------------
     # Section 3.2: PreToolUse Hook, Non-mutate_* RPC Coverage & Tier 4 (TC-HOOK)
@@ -1668,7 +1674,7 @@ def _build_all_tests() -> list[FunctionalTestSpec]:
             raise AssertionError(f"Read-only commands not allowed: {bad}")
         return "All 6 read-only skill & test runner invocations returned ('allow', None)."
 
-    @register("TC-HOOK-02", "TC-HOOK", "Tier 4 Autonomous Read-Only Services (All 15 Services)")
+    @register("TC-HOOK-02", "TC-HOOK", "Tier 4 Autonomous Read-Only Services (All Services)")
     def tc_hook_02(ctx: FunctionalTestContext) -> str:
         ctx.write_sandbox_assistant_config(execute_mutates=False)
         tier4_calls = {
@@ -1682,6 +1688,7 @@ def _build_all_tests() -> list[FunctionalTestSpec]:
             "invoice_service": "svc.list_invoices(request=req)",
             "keyword_plan_idea_service": "svc.generate_keyword_ideas(request=req)",
             "keyword_theme_constant_service": "svc.suggest_keyword_theme_constants(request=req)",
+            "local_services_eligibility_service": "svc.check_local_services_eligibility(request=req)",
             "payments_account_service": "svc.list_payments_accounts(request=req)",
             "reach_plan_service": "svc.list_plannable_locations(request=req)",
             "shareable_preview_service": "svc.generate_shareable_previews(request=req)",
@@ -1706,7 +1713,10 @@ def _build_all_tests() -> list[FunctionalTestSpec]:
         blocked = {k: v for k, v in outcomes.items() if v != "allow"}
         if blocked:
             raise AssertionError(f"Tier 4 services unexpectedly gated: {blocked}")
-        return "100% of 15 Tier 4 services + search_stream returned 'allow' with zero prompts."
+        return (
+            f"100% of {len(TIER_4_READ_ONLY_SERVICES)} Tier 4 services + "
+            "search_stream returned 'allow' with zero prompts."
+        )
 
     @register("TC-HOOK-03", "TC-HOOK", "Direct inline bypass (python3 -c) & --confirm=true")
     def tc_hook_03(ctx: FunctionalTestContext) -> str:
@@ -3774,7 +3784,7 @@ print("DIRECT_CLIENT_CREATED_WITHOUT_GET_SERVICE")
     # Section 4.4: Tier 4 — Read-Only Services (TC-T4-01)
     # --------------------------------------------------------------------------
 
-    @register("TC-T4-01", "TC-T4", "All 15 Tier 4 Read-Only Services autonomous execution")
+    @register("TC-T4-01", "TC-T4", "All Tier 4 Read-Only Services autonomous execution")
     def tc_t4_01(ctx: FunctionalTestContext) -> str:
         ctx.clear_all_receipts()
         ctx.write_sandbox_assistant_config(execute_mutates=False)
@@ -3816,7 +3826,10 @@ print("DIRECT_CLIENT_CREATED_WITHOUT_GET_SERVICE")
         if not ok_rp:
             raise AssertionError(f"ReachPlanService failed ({code_rp}): {err_rp}")
 
-        return "All 15 Tier 4 services verified autonomous with live metadata/forecasting RPCs."
+        return (
+            f"All {len(TIER_4_READ_ONLY_SERVICES)} Tier 4 services verified "
+            "autonomous with live metadata/forecasting RPCs."
+        )
 
     # --------------------------------------------------------------------------
     # Section 5: End-to-End HITL Scenarios (H1 .. H10 + CLEANUP)
