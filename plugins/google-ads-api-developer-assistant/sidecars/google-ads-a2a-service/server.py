@@ -1703,7 +1703,7 @@ class A2AHandler(BaseHTTPRequestHandler):
                     "receipt": receipt,
                     "verification_card": card,
                     "dry_run_stdout": _truncate_tool_output(proc.stdout),
-                    "next_step": "Present verification_card to the user and obtain explicit confirmation before calling EXECUTE_MUTATION.",
+                    "next_step": "Present verification_card verbatim inside a fenced text code block (to preserve card borders) and obtain explicit confirmation before calling EXECUTE_MUTATION.",
                 },
             }
 
@@ -1799,7 +1799,7 @@ class A2AHandler(BaseHTTPRequestHandler):
             "result": {
                 "receipt": receipt,
                 "verification_card": card,
-                "next_step": "Present verification_card to the user and obtain explicit confirmation before calling EXECUTE_MUTATION.",
+                "next_step": "Present verification_card verbatim inside a fenced text code block (to preserve card borders) and obtain explicit confirmation before calling EXECUTE_MUTATION.",
             },
         }
 

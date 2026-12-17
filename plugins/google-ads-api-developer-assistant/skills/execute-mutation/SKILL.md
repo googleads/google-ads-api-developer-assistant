@@ -87,7 +87,7 @@ Evaluate and articulate the exact consequences of the requested change across th
 
 ## Step 4: User Verification Prompt & Hook-Gated Execution
 
-1. After `--dry-run` succeeds, present the **Mutation & Consequence Verification Card** output to the user and ask for explicit confirmation, using your CLI's normal way of asking the user a question.
+1. After `--dry-run` succeeds, present the **Mutation & Consequence Verification Card** output verbatim inside a fenced ```` ```text ```` code block (so its monospace borders and alignment are preserved) and ask for explicit confirmation, using your CLI's normal way of asking the user a question.
 2. **Wait for the user's response.** Do NOT invoke `--execute` in the same turn as `--dry-run`.
    - **If the user declines** (in chat, or by denying the native CLI confirmation prompt for `--execute`), invalidate the pending receipt and record the rejection in the audit log, then stop. Do not run `--execute`:
      ```bash

@@ -22,10 +22,12 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import tomllib
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+import unicodedata
 import uuid
 
 _MESSAGE_TO_DICT: Any = None
@@ -5712,7 +5714,7 @@ def _mask_receipt_for_storage(receipt: Dict[str, Any]) -> Dict[str, Any]:
     re-hashing the masked payload.
     """
     stored = dict(receipt)
-    for key in ("ato_escalation", "rendered_verification_card", "consequences"):
+    for key in ("ato_escalation", "consequences"):
         if key in stored:
             stored[key] = _mask_emails_in_obj(stored[key])
     calls = stored.get("dry_run_rpc_calls")
@@ -5736,6 +5738,29 @@ def _mask_receipt_for_storage(receipt: Dict[str, Any]) -> Dict[str, Any]:
                 c_copy["request_payload_masked"] = True
             masked_calls.append(c_copy)
         stored["dry_run_rpc_calls"] = masked_calls
+    if "rendered_verification_card" in stored:
+        orig_card = stored["rendered_verification_card"]
+        masked_card = _mask_emails_in_obj(orig_card)
+        if masked_card != orig_card and isinstance(orig_card, str):
+            # Re-render from masked fields so the card's right border stays aligned.
+            card_src = {
+                **stored,
+                "script_path": "",
+                "operation_summary": _mask_emails_in_obj(
+                    stored.get("operation_summary", "")
+                ),
+                "before_state": _mask_emails_in_obj(
+                    stored.get("before_state", "")
+                ),
+                "after_state": _mask_emails_in_obj(
+                    stored.get("after_state", "")
+                ),
+            }
+            stored["rendered_verification_card"] = _mask_emails_in_obj(
+                format_verification_card(card_src)
+            )
+        else:
+            stored["rendered_verification_card"] = masked_card
     return stored
 
 
@@ -6533,11 +6558,165 @@ def load_and_verify_receipt(
     return True, "Dry-run receipt verified.", receipt
 
 
+_CARD_DOUBLE_BOX: Dict[str, str] = {
+    "tl": "╔", "tr": "╗", "bl": "╚", "br": "╝",
+    "h": "═", "v": "║",
+    "ml": "╠", "mr": "╣", "mh": "═",
+    "sl": "╟", "sr": "╢", "sh": "─",
+}
+_CARD_SINGLE_BOX: Dict[str, str] = {
+    "tl": "┌", "tr": "┐", "bl": "└", "br": "┘",
+    "h": "─", "v": "│",
+    "ml": "╞", "mr": "╡", "mh": "═",
+    "sl": "├", "sr": "┤", "sh": "─",
+}
+_CARD_ASCII_BOX_TRANS = str.maketrans({
+    "╔": "+", "╗": "+", "╚": "+", "╝": "+",
+    "╠": "+", "╣": "+", "╟": "+", "╢": "+",
+    "┌": "+", "┐": "+", "└": "+", "┘": "+",
+    "╞": "+", "╡": "+", "├": "+", "┤": "+",
+    "═": "=", "─": "-", "║": "|", "│": "|",
+})
+_CARD_ASCII_PUNCT_TRANS = str.maketrans({"—": "-", "–": "-", "•": "*"})
+_CARD_KV_INDENT = " " * 16
+
+
+def _card_display_width(text: str) -> int:
+    """Returns approximate monospace terminal column width of a single line."""
+    if text.isascii():
+        return len(text)
+    width = 0
+    for ch in text:
+        if unicodedata.combining(ch) or unicodedata.category(ch) == "Cf":
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
+    return width
+
+
+def _wrap_card_entry(text: str, width: int, indent: str = "") -> List[str]:
+    """Wraps a card entry on whitespace without splitting long tokens or hyphens."""
+    clean = str(text).replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
+    out: List[str] = []
+    for idx, raw_line in enumerate(clean.split("\n")):
+        if not raw_line.strip():
+            out.append("")
+            continue
+        stripped = raw_line.lstrip(" ")
+        lead = raw_line[: len(raw_line) - len(stripped)]
+        init_indent = lead if idx == 0 else (lead or indent)
+        sub_indent = indent
+        if len(sub_indent) > 2:
+            max_word = max((len(tok) for tok in stripped.split()), default=0)
+            if max_word + len(sub_indent) > width and max_word + 2 <= width:
+                sub_indent = "  "
+        wrapped = textwrap.wrap(
+            stripped,
+            width=width,
+            initial_indent=init_indent,
+            subsequent_indent=sub_indent,
+            break_long_words=False,
+            break_on_hyphens=False,
+            replace_whitespace=False,
+            drop_whitespace=True,
+        )
+        out.extend(wrapped or [""])
+    return out
+
+
+def render_hitl_card(
+    header_lines: Sequence[str],
+    sections: Sequence[Tuple[Optional[str], Sequence[Tuple[str, str]]]],
+    footer_lines: Sequence[str] = (),
+    *,
+    heavy: bool = False,
+    min_inner_width: int = 80,
+    center_header: bool = True,
+) -> str:
+    """Renders a 4-sided bordered text card with labeled section dividers."""
+    box = _CARD_DOUBLE_BOX if heavy else _CARD_SINGLE_BOX
+    wrapped_header: List[str] = []
+    for hl in header_lines:
+        wrapped_header.extend(_wrap_card_entry(hl, min_inner_width))
+
+    wrapped_sections: List[Tuple[Optional[str], List[str]]] = []
+    for title, entries in sections:
+        lines: List[str] = []
+        for text, sub_indent in entries:
+            lines.extend(_wrap_card_entry(text, min_inner_width, indent=sub_indent))
+        if lines:
+            wrapped_sections.append((title, lines))
+
+    wrapped_footer: List[str] = []
+    for fl in footer_lines:
+        wrapped_footer.extend(_wrap_card_entry(fl, min_inner_width))
+
+    inner = min_inner_width
+    for ln in wrapped_header + wrapped_footer:
+        inner = max(inner, _card_display_width(ln))
+    for title, lines in wrapped_sections:
+        if title:
+            inner = max(inner, _card_display_width(title) + 6)
+        for ln in lines:
+            inner = max(inner, _card_display_width(ln))
+
+    span = inner + 2  # 1-space inner padding on left and right
+
+    def _row(ln: str, center: bool = False) -> str:
+        pad = max(0, inner - _card_display_width(ln))
+        if center and pad > 0:
+            left = pad // 2
+            return f"{box['v']} {' ' * left}{ln}{' ' * (pad - left)} {box['v']}"
+        return f"{box['v']} {ln}{' ' * pad} {box['v']}"
+
+    def _divider(title: Optional[str], major: bool = False) -> str:
+        lch = box["ml"] if major else box["sl"]
+        rch = box["mr"] if major else box["sr"]
+        hch = box["mh"] if major else box["sh"]
+        if not title:
+            return f"{lch}{hch * span}{rch}"
+        label = f" {title} "
+        rem = max(1, span - 2 - _card_display_width(label))
+        return f"{lch}{hch * 2}{label}{hch * rem}{rch}"
+
+    out: List[str] = [f"{box['tl']}{box['h'] * span}{box['tr']}"]
+    for ln in wrapped_header:
+        out.append(_row(ln, center=center_header))
+    for idx, (title, lines) in enumerate(wrapped_sections):
+        out.append(_divider(title, major=(idx == 0)))
+        for ln in lines:
+            out.append(_row(ln))
+    if wrapped_footer:
+        out.append(_divider(None, major=True))
+        for ln in wrapped_footer:
+            out.append(_row(ln))
+    out.append(f"{box['bl']}{box['h'] * span}{box['br']}")
+    return "\n".join(out)
+
+
+def _to_printable_card(card_text: str, encoding: Optional[str] = None) -> str:
+    """Falls back to 1:1 ASCII box borders when stdout cannot encode Unicode."""
+    enc = encoding or getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        card_text.encode(enc)
+        return card_text
+    except LookupError:
+        return card_text.translate(_CARD_ASCII_BOX_TRANS)
+    except UnicodeEncodeError:
+        pass
+    ascii_box = card_text.translate(_CARD_ASCII_BOX_TRANS)
+    try:
+        ascii_box.encode(enc)
+        return ascii_box
+    except UnicodeEncodeError:
+        return (
+            ascii_box.translate(_CARD_ASCII_PUNCT_TRANS)
+            .encode(enc, errors="replace")
+            .decode(enc)
+        )
+
+
 def format_verification_card(receipt: Dict[str, Any]) -> str:
-    """Formats a classification-driven 5-part Mutation & Consequence Card."""
-    consequences_lines = "\n".join(
-        f"  - {c}" for c in receipt.get("consequences", [])
-    )
+    """Formats a bordered, classification-driven Mutation & Consequence Card."""
     reversibility = receipt.get("reversibility", "UNKNOWN")
     if "IRREVERSIBLE" in reversibility:
         rev_badge = "IRREVERSIBLE (PERMANENT)"
@@ -6617,10 +6796,6 @@ def format_verification_card(receipt: Dict[str, Any]) -> str:
         if cls_info.get("elevated_from_inner_op")
         else ""
     )
-    tier_line = (
-        f"Tier / Class  : {cls_info['classification_tier']} — "
-        f"{cls_info['classification_category']}{elev_tag}\n"
-    )
     if "is_unclassified" in receipt:
         is_unclassified = bool(receipt.get("is_unclassified"))
         unclassified_svcs = list(receipt.get("unclassified_services") or [])
@@ -6634,54 +6809,83 @@ def format_verification_card(receipt: Dict[str, Any]) -> str:
         )
         is_unclassified = bool(legacy_cls.get("is_unclassified"))
         unclassified_svcs = list(legacy_cls.get("unclassified_services") or [])
-    unclassified_line = ""
+
+    alert_entries: List[Tuple[str, str]] = []
+    risk_flags = receipt.get("financial_risk_flags") or []
+    risk_details = receipt.get("financial_risk_details") or []
+    if risk_flags:
+        risk_text = (
+            f"FINANCIAL RISK ALERT: {', '.join(str(f) for f in risk_flags)}"
+            + (f" — {'; '.join(str(d) for d in risk_details)}" if risk_details else "")
+        )
+        alert_entries.append((risk_text, "  "))
+    if ato_details.get("is_ato_risk"):
+        em_txt = ", ".join(ato_details.get("emails") or []) or "N/A"
+        role_txt = ", ".join(ato_details.get("access_roles") or []) or "N/A"
+        alert_entries.append(
+            (
+                "SECURITY ALERT: Account Takeover (ATO) & Permission Escalation Risk",
+                "  ",
+            )
+        )
+        alert_entries.append((f"  Target Email(s): {em_txt}", "    "))
+        alert_entries.append((f"  AccessRole     : {role_txt}", "    "))
+
+    target_entries: List[Tuple[str, str]] = [
+        (
+            f"Tier / Class  : {cls_info['classification_tier']} — "
+            f"{cls_info['classification_category']}{elev_tag}",
+            _CARD_KV_INDENT,
+        ),
+    ]
     if is_unclassified:
         svc_txt = f" ({', '.join(unclassified_svcs)})" if unclassified_svcs else ""
-        unclassified_line = (
-            f"Unclassified  : {_UNCLASSIFIED_SERVICE_NOTE}{svc_txt}\n"
+        target_entries.append(
+            (f"Unclassified  : {_UNCLASSIFIED_SERVICE_NOTE}{svc_txt}", _CARD_KV_INDENT)
         )
-    if tier_num == 3 and not receipt.get("is_financial_transaction"):
-        if is_unclassified:
-            spend_delta_line = (
-                f"Spend Delta   : UNKNOWN — {_UNCLASSIFIED_SERVICE_NOTE}\n"
-            )
-        else:
-            spend_delta_line = (
-                "Spend Delta   : $0.00 direct spend impact "
-                "(structural/administrative)\n"
-            )
-    else:
-        spend_delta_line = ""
+    target_entries.append(
+        (f"Customer ID   : {receipt.get('customer_id', 'Unknown')}", _CARD_KV_INDENT)
+    )
+    target_entries.append(
+        (f"Operation     : {receipt.get('operation_summary', 'Unknown')}", _CARD_KV_INDENT)
+    )
 
-    payload_block = ""
+    impact_entries: List[Tuple[str, str]] = []
     p_cids = payload_facts.get("payload_customer_ids") or []
     p_amts = payload_facts.get("micro_amounts") or []
     if p_cids or p_amts:
-        parts: List[str] = []
+        pb_items: List[str] = []
         if p_cids:
-            parts.append(f"Customer ID(s): {', '.join(p_cids)}")
+            pb_items.append(f"Customer ID(s): {', '.join(p_cids)}")
         if p_amts:
             amt_strs = [
                 f"{a['field']}={a['formatted_currency']} ({a['micros']} micros)"
                 for a in p_amts
             ]
-            parts.append(f"Monetary Fields: {', '.join(amt_strs)}")
-        drift_warn = ""
+            pb_items.append(f"Monetary Fields: {', '.join(amt_strs)}")
         if payload_facts.get("customer_id_mismatch") or payload_facts.get(
             "micro_unit_drift_detected"
         ):
-            drift_warn = " [WARNING: CLI PROSE DIFFERS FROM ACTUAL RPC PAYLOAD]"
+            pb_items.append("[WARNING: CLI PROSE DIFFERS FROM ACTUAL RPC PAYLOAD]")
         drift_fields = payload_facts.get("micro_unit_drift_fields") or []
         if payload_facts.get("micro_unit_drift_detected") and drift_fields:
-            drift_warn += " [AMOUNT DRIFT: " + ", ".join(
-                f"{d.get('field')}={d.get('payload_amount')} vs CLI "
-                f"{d.get('closest_cli_amount')}"
-                for d in drift_fields
-                if isinstance(d, dict)
-            ) + "]"
+            pb_items.append(
+                "[AMOUNT DRIFT: "
+                + ", ".join(
+                    f"{d.get('field')}={d.get('payload_amount')} vs CLI "
+                    f"{d.get('closest_cli_amount')}"
+                    for d in drift_fields
+                    if isinstance(d, dict)
+                )
+                + "]"
+            )
         if payload_facts.get("cli_monetary_omitted"):
-            drift_warn += " [WARNING: CLI PROSE OMITTED MONETARY AMOUNTS PRESENT IN PAYLOAD]"
-        payload_block = f"Payload-Bound : {' | '.join(parts)}{drift_warn}\n"
+            pb_items.append(
+                "[WARNING: CLI PROSE OMITTED MONETARY AMOUNTS PRESENT IN PAYLOAD]"
+            )
+        for idx, item in enumerate(pb_items):
+            prefix = "Payload-Bound : " if idx == 0 else _CARD_KV_INDENT
+            impact_entries.append((f"{prefix}{item}", _CARD_KV_INDENT))
 
     batch_totals = payload_facts.get("batch_totals") or {}
     agg_daily_micros = int(payload_facts.get("aggregate_daily_micros", 0) or 0)
@@ -6693,88 +6897,104 @@ def format_verification_card(receipt: Dict[str, Any]) -> str:
                 f"({b_info['total_micros']} micros)"
             )
     if batch_lines or agg_daily_micros > 0:
+        be_items: List[str] = []
         cur_lbl = payload_facts.get("currency_code") or receipt.get("currency_code") or ""
-        cur_part = f"Currency: {cur_lbl} | " if cur_lbl else ""
-        agg_part = (
-            f"Aggregate Batch Spend: {payload_facts.get('aggregate_daily_formatted')} "
-            f"({agg_daily_micros} micros) | 30.4x Max Monthly Exposure: "
-            f"{payload_facts.get('monthly_exposure_30_4x')}"
-            if agg_daily_micros > 0
-            else ""
-        )
-        detail_part = f" [{'; '.join(batch_lines)}]" if batch_lines else ""
-        payload_block += f"Batch Exposure: {cur_part}{agg_part}{detail_part}\n"
+        if cur_lbl:
+            be_items.append(f"Currency: {cur_lbl}")
+        if agg_daily_micros > 0:
+            be_items.append(
+                f"Aggregate Batch Spend: {payload_facts.get('aggregate_daily_formatted')} "
+                f"({agg_daily_micros} micros)"
+            )
+            be_items.append(
+                f"30.4x Max Monthly Exposure: {payload_facts.get('monthly_exposure_30_4x')}"
+            )
+        for bl in batch_lines:
+            be_items.append(f"[{bl}]")
+        for idx, item in enumerate(be_items):
+            prefix = "Batch Exposure: " if idx == 0 else _CARD_KV_INDENT
+            impact_entries.append((f"{prefix}{item}", _CARD_KV_INDENT))
 
-    risk_flags = receipt.get("financial_risk_flags") or []
-    risk_details = receipt.get("financial_risk_details") or []
-    risk_block = ""
-    if risk_flags:
-        risk_block = (
-            f"FINANCIAL RISK ALERT: {', '.join(str(f) for f in risk_flags)}"
-            + (f" — {'; '.join(str(d) for d in risk_details)}" if risk_details else "")
-            + "\n"
-        )
-
-    ato_block = ""
-    if ato_details.get("is_ato_risk"):
-        em_txt = ", ".join(ato_details.get("emails") or []) or "N/A"
-        role_txt = ", ".join(ato_details.get("access_roles") or []) or "N/A"
-        ato_block = (
-            "SECURITY ALERT: Account Takeover (ATO) & Permission Escalation "
-            f"Risk — Target Email(s): {em_txt} | AccessRole: {role_txt}\n"
-        )
-
-    financial_line = ""
     if receipt.get("is_financial_transaction"):
         fin_limits, _ = read_financial_limits()
         has_active_cap = any(float(v or 0) > 0 for v in fin_limits.values())
-        if has_active_cap:
-            cap_note = (
-                "; within configured upper limits in config/financial_limits"
+        cap_note = (
+            "; within configured upper limits in config/financial_limits"
+            if has_active_cap
+            else ""
+        )
+        impact_entries.append(
+            (
+                "Financial Txn : YES (explicit monetary/spend/billing impact "
+                f"disclosure verified{cap_note})",
+                _CARD_KV_INDENT,
+            )
+        )
+    elif tier_num == 3:
+        if is_unclassified:
+            impact_entries.append(
+                (f"Spend Delta   : UNKNOWN — {_UNCLASSIFIED_SERVICE_NOTE}", _CARD_KV_INDENT)
             )
         else:
-            cap_note = ""
-        financial_line = (
-            "Financial Txn : YES (explicit monetary/spend/billing impact "
-            f"disclosure verified{cap_note})\n"
-        )
-    challenge_line = ""
+            impact_entries.append(
+                (
+                    "Spend Delta   : $0.00 direct spend impact (structural/administrative)",
+                    _CARD_KV_INDENT,
+                )
+            )
+
+    change_entries: List[Tuple[str, str]] = [
+        (f"Before State  : {receipt.get('before_state', 'N/A')}", _CARD_KV_INDENT),
+        (f"After State   : {receipt.get('after_state', 'N/A')}", _CARD_KV_INDENT),
+        (f"Reversibility : {rev_badge}", _CARD_KV_INDENT),
+    ]
+
+    consequence_entries: List[Tuple[str, str]] = [
+        (f"  - {c}", "    ") for c in receipt.get("consequences", [])
+    ] or [("  - (none specified)", "    ")]
+
+    ts_iso = receipt.get("timestamp_iso", "")
     req_sha_str = str(receipt.get("request_sha256", "") or "")
     challenge_code = str(
         receipt.get("challenge_code") or (req_sha_str[:6].upper() if req_sha_str else "")
     )
+    receipt_entries: List[Tuple[str, str]] = [
+        (f"Mutates Config: {mutates_cfg_line}", _CARD_KV_INDENT),
+        (
+            f"Dry-Run Status: PASSED (validate_only=True verified at {ts_iso})",
+            _CARD_KV_INDENT,
+        ),
+        (f"Request SHA256: {receipt.get('request_sha256', 'N/A')}", _CARD_KV_INDENT),
+    ]
     if challenge_code and tier_num in (1, 3):
-        challenge_line = f"Challenge Code: {challenge_code} (Tier {tier_num} receipt confirmation token)\n"
-    ts_iso = receipt.get("timestamp_iso", "")
-    sep = "=" * 70
-    return (
-        f"{sep}\n"
-        f"{cls_info['template_header']}\n"
-        "GOOGLE ADS API MUTATION & CONSEQUENCE VERIFICATION CARD\n"
-        f"{sep}\n"
-        f"{tier_line}"
-        f"{unclassified_line}"
-        f"Customer ID   : {receipt.get('customer_id', 'Unknown')}\n"
-        f"Operation     : {receipt.get('operation_summary', 'Unknown')}\n"
-        f"{payload_block}"
-        f"{risk_block}"
-        f"{ato_block}"
-        f"{financial_line}"
-        f"{spend_delta_line}"
-        f"Mutates Config: {mutates_cfg_line}\n"
-        f"Dry-Run Status: PASSED (validate_only=True verified at {ts_iso})\n"
-        f"Request SHA256: {receipt.get('request_sha256', 'N/A')}\n"
-        f"{challenge_line}"
-        f"Before State  : {receipt.get('before_state', 'N/A')}\n"
-        f"After State   : {receipt.get('after_state', 'N/A')}\n"
-        f"Reversibility : {rev_badge}\n"
-        "Consequences  :\n"
-        f"{consequences_lines}\n"
-        f"{sep}\n"
-        "NEXT STEP: Present this card to the user and obtain explicit "
-        "confirmation\n"
-        "before running with --execute (or run --reject on denial).\n"
-        f"{sep}"
+        receipt_entries.append(
+            (
+                f"Challenge Code: {challenge_code} (Tier {tier_num} receipt confirmation token)",
+                _CARD_KV_INDENT,
+            )
+        )
+
+    sections: List[Tuple[Optional[str], Sequence[Tuple[str, str]]]] = []
+    if alert_entries:
+        sections.append(("[!] ALERTS", alert_entries))
+    sections.append(("TARGET & CLASSIFICATION", target_entries))
+    if impact_entries:
+        sections.append(("PAYLOAD & FINANCIAL IMPACT", impact_entries))
+    sections.append(("PROPOSED CHANGE", change_entries))
+    sections.append(("CONSEQUENCES", consequence_entries))
+    sections.append(("VERIFICATION & RECEIPT", receipt_entries))
+
+    return render_hitl_card(
+        header_lines=[
+            str(cls_info["template_header"]),
+            "GOOGLE ADS API MUTATION & CONSEQUENCE VERIFICATION CARD",
+        ],
+        sections=sections,
+        footer_lines=[
+            "NEXT STEP: Present this card to the user and obtain explicit "
+            "confirmation before running with --execute (or run --reject on denial).",
+        ],
+        heavy=(tier_num in (0, 1) or bool(ato_details.get("is_ato_risk"))),
     )
 
 
@@ -7330,12 +7550,12 @@ def main() -> None:
                         "to authorize live execution.\n"
                     )
                     tty_out.flush()
-                card_text = card_text.replace(
-                    ch_code, "[DISPLAYED ON /dev/tty ONLY]"
+                card_text = format_verification_card(
+                    {**receipt, "challenge_code": "[DISPLAYED ON /dev/tty ONLY]"}
                 )
             except OSError:
                 pass
-        print(card_text)
+        print(_to_printable_card(card_text))
         return
 
     # Phase 2: --execute

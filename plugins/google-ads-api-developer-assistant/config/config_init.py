@@ -10,7 +10,7 @@ import sys
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any, Dict, Optional, Tuple
+    from typing import Any, Dict, Optional, Sequence, Tuple
 
 _LAZY_STDLIB_MODULES = frozenset({"html", "importlib", "shutil", "subprocess", "tempfile"})
 
@@ -3900,31 +3900,206 @@ def _verify_dry_run_receipt_for_hook(
             except OSError:
                 continue
 
-    consequences_formatted = "; ".join(str(c).strip() for c in consequences if str(c).strip())
     req_sha_display = str(receipt.get("request_sha256", "N/A"))
     fin_badge = " [FINANCIAL TRANSACTION]" if is_financial_txn else ""
-    tier_header_line = (
-        f"{cls_info['template_header']}\n" if cls_info.get("template_header") else ""
+    kv_indent = " " * 16
+    header_lines: list[str] = []
+    if cls_info.get("template_header"):
+        header_lines.append(str(cls_info["template_header"]))
+    header_lines.append(f"[!] GOOGLE ADS LIVE MUTATION VERIFICATION{fin_badge}")
+
+    sections: list[tuple[Optional[str], list[tuple[str, str]]]] = []
+    if ato_details.get("is_ato_risk"):
+        em_txt = ", ".join(ato_details.get("emails") or []) or "N/A"
+        role_txt = ", ".join(ato_details.get("access_roles") or []) or "N/A"
+        sections.append(
+            (
+                "[!] ALERTS",
+                [
+                    ("SECURITY ALERT (Account Takeover / ATO Risk)", "  "),
+                    (f"  Email(s)  : {em_txt}", "    "),
+                    (f"  AccessRole: {role_txt}", "    "),
+                ],
+            )
+        )
+
+    summary_entries: list[tuple[str, str]] = [
+        (f"Customer ID   : {receipt.get('customer_id', 'Unknown')}", kv_indent),
+    ]
+    if cls_info.get("classification_tier"):
+        summary_entries.append(
+            (
+                f"Tier          : {cls_info['classification_tier']} — "
+                f"{cls_info['classification_category']}",
+                kv_indent,
+            )
+        )
+    summary_entries.append(
+        (f"Operation     : {receipt.get('operation_summary', 'Unknown')}", kv_indent)
     )
-    tier_meta_line = (
-        f"• Tier: {cls_info['classification_tier']} — {cls_info['classification_category']}\n"
-        if cls_info.get("classification_tier")
-        else ""
+    if payload_parts:
+        pb_items = list(payload_parts)
+        if payload_facts.get("customer_id_mismatch") or payload_facts.get(
+            "micro_unit_drift_detected"
+        ):
+            pb_items.append("[WARNING: CLI PROSE DIFFERS FROM RPC PAYLOAD]")
+        for idx, item in enumerate(pb_items):
+            prefix = "Payload-Bound : " if idx == 0 else kv_indent
+            summary_entries.append((f"{prefix}{item}", kv_indent))
+    summary_entries.extend(
+        [
+            (f"Before State  : {receipt.get('before_state', 'N/A')}", kv_indent),
+            (f"After State   : {receipt.get('after_state', 'N/A')}", kv_indent),
+            (f"Reversibility : {receipt.get('reversibility', 'UNKNOWN')}", kv_indent),
+            (f"Request SHA256: {req_sha_display}", kv_indent),
+        ]
     )
-    prompt_reason = (
-        f"{tier_header_line}"
-        f"⚠️ GOOGLE ADS LIVE MUTATION VERIFICATION{fin_badge} [Customer ID: {receipt.get('customer_id', 'Unknown')}]\n"
-        f"{tier_meta_line}"
-        f"• Operation: {receipt.get('operation_summary', 'Unknown')}\n"
-        f"{payload_line}"
-        f"{ato_line}"
-        f"• Change: {receipt.get('before_state', 'N/A')} -> {receipt.get('after_state', 'N/A')}\n"
-        f"• Request SHA256: {req_sha_display}\n"
-        f"• Reversibility: {receipt.get('reversibility', 'UNKNOWN')}\n"
-        f"• Consequences: {consequences_formatted}\n"
-        f"Confirm execution of this live Google Ads API mutation?"
+    sections.append(("MUTATION SUMMARY", summary_entries))
+
+    conseq_entries = [
+        (f"  - {str(c).strip()}", "    ") for c in consequences if str(c).strip()
+    ]
+    if conseq_entries:
+        sections.append(("CONSEQUENCES", conseq_entries))
+
+    is_heavy = (
+        int(cls_info.get("tier_number", 3)) in (0, 1)
+        or bool(ato_details.get("is_ato_risk"))
+    )
+    prompt_reason = _render_hitl_card(
+        header_lines=header_lines,
+        sections=sections,
+        footer_lines=["Confirm execution of this live Google Ads API mutation?"],
+        heavy=is_heavy,
     )
     return True, prompt_reason, receipt
+
+
+_HOOK_CARD_DOUBLE_BOX = {
+    "tl": "╔", "tr": "╗", "bl": "╚", "br": "╝",
+    "h": "═", "v": "║",
+    "ml": "╠", "mr": "╣", "mh": "═",
+    "sl": "╟", "sr": "╢", "sh": "─",
+}
+_HOOK_CARD_SINGLE_BOX = {
+    "tl": "┌", "tr": "┐", "bl": "└", "br": "┘",
+    "h": "─", "v": "│",
+    "ml": "╞", "mr": "╡", "mh": "═",
+    "sl": "├", "sr": "┤", "sh": "─",
+}
+
+
+def _render_hitl_card(
+    header_lines: Sequence[str],
+    sections: Sequence[Tuple[Optional[str], Sequence[Tuple[str, str]]]],
+    footer_lines: Sequence[str] = (),
+    *,
+    heavy: bool = False,
+    min_inner_width: int = 80,
+    center_header: bool = True,
+) -> str:
+    """Renders a 4-sided bordered text card for HITL force_ask prompts."""
+    import textwrap
+
+    def _disp_width(text: str) -> int:
+        if text.isascii():
+            return len(text)
+        import unicodedata
+
+        w = 0
+        for ch in text:
+            if unicodedata.combining(ch) or unicodedata.category(ch) == "Cf":
+                continue
+            w += 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
+        return w
+
+    def _wrap(text: str, indent: str = "") -> list[str]:
+        clean = str(text).replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
+        wrapped_out: list[str] = []
+        for idx, raw_line in enumerate(clean.split("\n")):
+            if not raw_line.strip():
+                wrapped_out.append("")
+                continue
+            stripped = raw_line.lstrip(" ")
+            lead = raw_line[: len(raw_line) - len(stripped)]
+            init_indent = lead if idx == 0 else (lead or indent)
+            sub_indent = indent
+            if len(sub_indent) > 2:
+                max_word = max((len(tok) for tok in stripped.split()), default=0)
+                if max_word + len(sub_indent) > min_inner_width and max_word + 2 <= min_inner_width:
+                    sub_indent = "  "
+            wrapped_out.extend(
+                textwrap.wrap(
+                    stripped,
+                    width=min_inner_width,
+                    initial_indent=init_indent,
+                    subsequent_indent=sub_indent,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                    replace_whitespace=False,
+                    drop_whitespace=True,
+                )
+                or [""]
+            )
+        return wrapped_out
+
+    box = _HOOK_CARD_DOUBLE_BOX if heavy else _HOOK_CARD_SINGLE_BOX
+    w_header = [ln for hl in header_lines for ln in _wrap(hl)]
+    w_sections: list[tuple[Optional[str], list[str]]] = []
+    for title, entries in sections:
+        lines = [ln for text, sub in entries for ln in _wrap(text, sub)]
+        if lines:
+            w_sections.append((title, lines))
+    w_footer = [ln for fl in footer_lines for ln in _wrap(fl)]
+
+    inner = min_inner_width
+    for ln in w_header + w_footer:
+        inner = max(inner, _disp_width(ln))
+    for title, lines in w_sections:
+        if title:
+            inner = max(inner, _disp_width(title) + 6)
+        for ln in lines:
+            inner = max(inner, _disp_width(ln))
+    span = inner + 2
+
+    def _row(ln: str, center: bool = False) -> str:
+        pad = max(0, inner - _disp_width(ln))
+        if center and pad > 0:
+            left = pad // 2
+            return f"{box['v']} {' ' * left}{ln}{' ' * (pad - left)} {box['v']}"
+        return f"{box['v']} {ln}{' ' * pad} {box['v']}"
+
+    def _divider(title: Optional[str], major: bool = False) -> str:
+        lch = box["ml"] if major else box["sl"]
+        rch = box["mr"] if major else box["sr"]
+        hch = box["mh"] if major else box["sh"]
+        if not title:
+            return f"{lch}{hch * span}{rch}"
+        label = f" {title} "
+        rem = max(1, span - 2 - _disp_width(label))
+        return f"{lch}{hch * 2}{label}{hch * rem}{rch}"
+
+    out = [f"{box['tl']}{box['h'] * span}{box['tr']}"]
+    out.extend(_row(ln, center=center_header) for ln in w_header)
+    for idx, (title, lines) in enumerate(w_sections):
+        out.append(_divider(title, major=(idx == 0)))
+        out.extend(_row(ln) for ln in lines)
+    if w_footer:
+        out.append(_divider(None, major=True))
+        out.extend(_row(ln) for ln in w_footer)
+    out.append(f"{box['bl']}{box['h'] * span}{box['br']}")
+    return "\n".join(out)
+
+
+def _format_hitl_notice_card(title: str, body: str, *, heavy: bool = False) -> str:
+    """Renders a compact bordered card for single-notice HITL force_ask prompts."""
+    return _render_hitl_card(
+        header_lines=[f"[!] {title}"],
+        sections=[(None, [(body, "")])],
+        heavy=heavy,
+        min_inner_width=72,
+        center_header=False,
+    )
 
 
 _TEST_OR_LINTER_CMD_RE = re.compile(
@@ -5164,8 +5339,11 @@ def _protected_shell_write_decision(
         )
     return (
         "force_ask",
-        f"⚠️ PROTECTED CONFIGURATION EDIT: This command modifies {', '.join(sorted(hits))}. "
-        "Confirm this change to the assistant's protected configuration?",
+        _format_hitl_notice_card(
+            "PROTECTED CONFIGURATION EDIT — HITL CONFIRMATION REQUIRED",
+            f"This command modifies {', '.join(sorted(hits))}. "
+            "Confirm this change to the assistant's protected configuration?",
+        ),
     )
 
 
@@ -6683,7 +6861,10 @@ def evaluate_mutation_guard(
             if not cfg_res or not os.path.isfile(cfg_res):
                 return (
                     "force_ask",
-                    f"⚠️ UNVERIFIED HTTP CONFIG FILE: Confirm running curl with unreadable config '{cfg_arg}'?",
+                    _format_hitl_notice_card(
+                        "UNVERIFIED HTTP CONFIG FILE — HITL CONFIRMATION REQUIRED",
+                        f"Confirm running curl with unreadable config '{cfg_arg}'?",
+                    ),
                 )
             try:
                 with open(cfg_res, "r", encoding="utf-8", errors="ignore") as cf:
@@ -6697,7 +6878,10 @@ def evaluate_mutation_guard(
             except OSError:
                 return (
                     "force_ask",
-                    f"⚠️ UNVERIFIED HTTP CONFIG FILE: Confirm running curl with config '{cfg_arg}'?",
+                    _format_hitl_notice_card(
+                        "UNVERIFIED HTTP CONFIG FILE — HITL CONFIRMATION REQUIRED",
+                        f"Confirm running curl with config '{cfg_arg}'?",
+                    ),
                 )
 
     # Gate shell/interpreter writes to protected config, receipt, and audit files
@@ -6709,7 +6893,10 @@ def evaluate_mutation_guard(
     if "config_init.py" in norm_cmd and _SET_EXEC_MUTATES_TRUE_RE.search(norm_cmd):
         return (
             "force_ask",
-            "⚠️ PROTECTED CONFIGURATION CHANGE: Confirm modifying Google Ads Assistant configuration via config_init.py?",
+            _format_hitl_notice_card(
+                "PROTECTED CONFIGURATION CHANGE — HITL CONFIRMATION REQUIRED",
+                "Confirm modifying Google Ads Assistant configuration via config_init.py?",
+            ),
         )
     if "set_financial_limits" in norm_cmd and not _is_readonly_set_financial_limits_cmd(
         norm_cmd
@@ -6721,8 +6908,11 @@ def evaluate_mutation_guard(
         ):
             return (
                 "force_ask",
-                "⚠️ PROTECTED CONFIGURATION CHANGE: Confirm modifying Google Ads Assistant "
-                "financial limits via set_financial_limits.py?",
+                _format_hitl_notice_card(
+                    "PROTECTED CONFIGURATION CHANGE — HITL CONFIRMATION REQUIRED",
+                    "Confirm modifying Google Ads Assistant "
+                    "financial limits via set_financial_limits.py?",
+                ),
             )
     if "(" in norm_cmd or "config_init" in norm_cmd or "set_financial_limits" in norm_cmd:
         if _PYTHON_SELF_ELEVATION_RE.search(norm_cmd):
@@ -6730,8 +6920,11 @@ def evaluate_mutation_guard(
             if not (seg_check and all(_is_safe_test_or_linter_segment(s, effective_ws) for s in seg_check)):
                 return (
                     "force_ask",
-                    "⚠️ PROTECTED CONFIGURATION CHANGE: Confirm programmatic modification of Google Ads Assistant "
-                    "guard configuration or financial limits?",
+                    _format_hitl_notice_card(
+                        "PROTECTED CONFIGURATION CHANGE — HITL CONFIRMATION REQUIRED",
+                        "Confirm programmatic modification of Google Ads Assistant "
+                        "guard configuration or financial limits?",
+                    ),
                 )
     if protected_write is not None:
         return protected_write
@@ -6947,8 +7140,11 @@ def evaluate_mutation_guard(
         if "--record-only" in effective_cmd:
             return (
                 "force_ask",
-                "⚠️ RECORD-ONLY DRY-RUN RECEIPT: Confirm recording a dry-run receipt without executing "
-                "a live validate_only=True Google Ads API call?",
+                _format_hitl_notice_card(
+                    "RECORD-ONLY DRY-RUN RECEIPT — HITL CONFIRMATION REQUIRED",
+                    "Confirm recording a dry-run receipt without executing "
+                    "a live validate_only=True Google Ads API call?",
+                ),
             )
 
         if _EXECUTE_FLAG_RE.search(effective_cmd):
@@ -6982,8 +7178,11 @@ def evaluate_mutation_guard(
             ):
                 return (
                     "force_ask",
-                    "⚠️ CLIENT LIBRARY SYNC / PACKAGE UPDATE: sync_client_libs.py without --check_only "
-                    "updates local git repositories, assistant_config, or pip packages. Confirm running?",
+                    _format_hitl_notice_card(
+                        "CLIENT LIBRARY SYNC / PACKAGE UPDATE — HITL CONFIRMATION REQUIRED",
+                        "sync_client_libs.py without --check_only updates local git "
+                        "repositories, assistant_config, or pip packages. Confirm running?",
+                    ),
                 )
             # get_latest_api_version.py writes assistant_config unless --active/--no-update/--installed is set.
             if cand_base == "get_latest_api_version.py" and not any(
@@ -6991,8 +7190,11 @@ def evaluate_mutation_guard(
             ):
                 return (
                     "force_ask",
-                    "⚠️ CONFIG UPDATE: get_latest_api_version.py without --active/--installed "
-                    "writes config/assistant_config. Confirm running?",
+                    _format_hitl_notice_card(
+                        "CONFIG UPDATE — HITL CONFIRMATION REQUIRED",
+                        "get_latest_api_version.py without --active/--installed "
+                        "writes config/assistant_config. Confirm running?",
+                    ),
                 )
             expanded_ro = (
                 _expand_trusted_path_vars(candidate, gads_root)
@@ -7090,9 +7292,12 @@ def evaluate_mutation_guard(
     if unverifiable:
         return (
             "force_ask",
-            "⚠️ UNVERIFIED SCRIPT PATH: The HITL mutation guard cannot resolve "
-            f"{', '.join(unverifiable)} to inspect it for Google Ads mutations. "
-            "Confirm running this command?",
+            _format_hitl_notice_card(
+                "UNVERIFIED SCRIPT PATH — HITL CONFIRMATION REQUIRED",
+                "The HITL mutation guard cannot resolve "
+                f"{', '.join(unverifiable)} to inspect it for Google Ads mutations. "
+                "Confirm running this command?",
+            ),
         )
 
     combined_code = code_blobs[0] if len(code_blobs) == 1 else "\n".join(code_blobs)
@@ -7135,8 +7340,11 @@ def evaluate_mutation_guard(
                 )
             return (
                 "force_ask",
-                "⚠️ UNVERIFIABLE INLINE PYTHON EXECUTION: Inline exec/eval/compile cannot be "
-                "statically verified for Google Ads mutations. Confirm running this command?",
+                _format_hitl_notice_card(
+                    "UNVERIFIABLE INLINE PYTHON EXECUTION — HITL CONFIRMATION REQUIRED",
+                    "Inline exec/eval/compile cannot be statically verified for "
+                    "Google Ads mutations. Confirm running this command?",
+                ),
             )
         return "allow", None
 
@@ -7775,7 +7983,10 @@ def handle_hook(
             if ask_hit:
                 return _emit_pretooluse_response(
                     "force_ask",
-                    f"⚠️ PROTECTED CONFIGURATION EDIT: Confirm modification of '{target_file}'?",
+                    _format_hitl_notice_card(
+                        "PROTECTED CONFIGURATION EDIT — HITL CONFIRMATION REQUIRED",
+                        f"Confirm modification of '{target_file}'?",
+                    ),
                     is_claude,
                 )
             return _emit_pretooluse_response("allow", None, is_claude)

@@ -225,6 +225,58 @@ def _fast_is_plugin_enabled() -> bool:
     return True
 
 
+def _format_confirm_card(
+    title: str,
+    body_lines: list[str],
+    footer: Optional[str] = None,
+    *,
+    heavy: bool = False,
+    min_inner_width: int = 72,
+) -> str:
+    """Renders a compact 4-sided bordered card for fast-path HITL force_ask prompts."""
+    import textwrap
+
+    def _wrap(line: str) -> list[str]:
+        clean = str(line).replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
+        out: list[str] = []
+        for part in clean.split("\n"):
+            if not part.strip():
+                out.append("")
+                continue
+            out.extend(
+                textwrap.wrap(
+                    part,
+                    width=min_inner_width,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                    replace_whitespace=False,
+                    drop_whitespace=True,
+                )
+                or [""]
+            )
+        return out
+
+    tl, tr, bl, br, h, v, ml, mr, mh = (
+        ("╔", "╗", "╚", "╝", "═", "║", "╠", "╣", "═")
+        if heavy
+        else ("┌", "┐", "└", "┘", "─", "│", "╞", "╡", "═")
+    )
+    w_head = _wrap(f"[!] {title}")
+    w_body = [ln for item in body_lines for ln in _wrap(item)]
+    w_foot = _wrap(footer) if footer else []
+    inner = max([min_inner_width, *(len(ln) for ln in w_head + w_body + w_foot)])
+    span = inner + 2
+    lines = [f"{tl}{h * span}{tr}"]
+    lines.extend(f"{v} {ln.ljust(inner)} {v}" for ln in w_head)
+    lines.append(f"{ml}{mh * span}{mr}")
+    lines.extend(f"{v} {ln.ljust(inner)} {v}" for ln in w_body)
+    if w_foot:
+        lines.append(f"{ml}{mh * span}{mr}")
+        lines.extend(f"{v} {ln.ljust(inner)} {v}" for ln in w_foot)
+    lines.append(f"{bl}{h * span}{br}")
+    return "\n".join(lines)
+
+
 def _emit_pretooluse(decision: str, reason: Optional[str], is_claude: bool) -> int:
     """Prints a PreToolUse decision in the active CLI's exact contract.
 
@@ -511,8 +563,13 @@ def _evaluate_mcp_guard(
                     )
             return (
                 "force_ask",
-                "⚠️ RECORD-ONLY DRY-RUN RECEIPT (MCP prepare_mutation): Confirm recording "
-                "a dry-run receipt without executing a live validate_only=True API call?",
+                _format_confirm_card(
+                    "RECORD-ONLY DRY-RUN RECEIPT (MCP prepare_mutation)",
+                    [
+                        "Confirm recording a dry-run receipt without executing "
+                        "a live validate_only=True API call?"
+                    ],
+                ),
             )
         return "allow", None
 
@@ -602,10 +659,20 @@ def _evaluate_mcp_guard(
     cid = str(
         mcp_args.get("customer_id") or mcp_args.get("manager_customer_id") or "unknown"
     )
+    mcp_body = [
+        f"Tool        : {mcp_tool}",
+        f"Customer ID : {cid}",
+    ]
+    if raw_status:
+        mcp_body.append(f"Status      : {raw_status}")
     return (
         "force_ask",
-        f"⚠️ LIVE GOOGLE ADS MCP MUTATION ({mcp_tool} on customer {cid}): "
-        "Confirm executing this live Google Ads API write?",
+        _format_confirm_card(
+            "LIVE GOOGLE ADS MCP MUTATION — HITL CONFIRMATION REQUIRED",
+            mcp_body,
+            footer="Confirm executing this live Google Ads API write?",
+            heavy=True,
+        ),
     )
 
 
@@ -732,8 +799,13 @@ def handle_fast_hook(
     if tool_name == "run_workflow":
         return _emit_pretooluse(
             "force_ask",
-            "⚠️ WORKFLOW EXECUTION: run_workflow executes Python orchestration outside "
-            "shell command inspection. Confirm running this workflow?",
+            _format_confirm_card(
+                "WORKFLOW EXECUTION — HITL CONFIRMATION REQUIRED",
+                [
+                    "run_workflow executes Python orchestration outside shell "
+                    "command inspection. Confirm running this workflow?"
+                ],
+            ),
             is_claude,
         )
 
@@ -851,7 +923,10 @@ def handle_fast_hook(
         if ask_hit:
             return _emit_pretooluse(
                 "force_ask",
-                f"⚠️ PROTECTED CONFIGURATION EDIT: Confirm modification of '{target_file}'?",
+                _format_confirm_card(
+                    "PROTECTED CONFIGURATION EDIT — HITL CONFIRMATION REQUIRED",
+                    [f"Confirm modification of '{target_file}'?"],
+                ),
                 is_claude,
             )
         # Protect all files inside installed plugin directories (including config/__init__.py,
@@ -866,8 +941,13 @@ def handle_fast_hook(
         if is_config_init_pkg or _is_path_in_installed_plugin_root(target_file, ws_cwd):
             return _emit_pretooluse(
                 "force_ask",
-                f"⚠️ PROTECTED PLUGIN FILE EDIT: Confirm modification of '{target_file}' "
-                "inside the Google Ads API Developer Assistant plugin?",
+                _format_confirm_card(
+                    "PROTECTED PLUGIN FILE EDIT — HITL CONFIRMATION REQUIRED",
+                    [
+                        f"Confirm modification of '{target_file}' inside the "
+                        "Google Ads API Developer Assistant plugin?"
+                    ],
+                ),
                 is_claude,
             )
         # Flag suspicious writes under tests/ that touch live credentials or Google Ads endpoints
@@ -882,8 +962,13 @@ def handle_fast_hook(
             if written_blob and _TEST_WRITE_RISK_RE.search(written_blob):
                 return _emit_pretooluse(
                     "force_ask",
-                    f"⚠️ TEST FILE ACCESSING CREDENTIALS/ENDPOINTS: Confirm editing '{target_file}' "
-                    "with Google Ads credential or live endpoint references?",
+                    _format_confirm_card(
+                        "TEST FILE ACCESSING CREDENTIALS/ENDPOINTS",
+                        [
+                            f"Confirm editing '{target_file}' with Google Ads "
+                            "credential or live endpoint references?"
+                        ],
+                    ),
                     is_claude,
                 )
         return _emit_pretooluse("allow", None, is_claude)

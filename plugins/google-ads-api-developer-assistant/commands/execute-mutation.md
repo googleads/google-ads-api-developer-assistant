@@ -32,7 +32,7 @@ Executes Google Ads API write/mutation operations (`create` and `update` only; d
      ```
 
 3. **Step 3 — Consequence Disclosure & User Confirmation**:
-   - Present the **Mutation & Consequence Verification Card** to the user and wait for explicit confirmation in a separate turn before invoking `--execute`.
+   - Present the **Mutation & Consequence Verification Card** verbatim inside a fenced ```` ```text ```` code block (preserving its monospace borders and alignment) to the user and wait for explicit confirmation in a separate turn before invoking `--execute`.
 
 4. **Step 4 — Hook-Gated Live Execution & Audit Trail**:
    - Ensure `execute_mutates = true` in `config/assistant_config`.

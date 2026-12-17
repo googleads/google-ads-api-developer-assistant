@@ -1089,53 +1089,89 @@ presents two confirmation surfaces before any live spend-affecting RPC runs
 1.  **Dry-Run Verification Card (Step 3 — printed by `run_mutation.py --dry-run`):**
 
     ```text
-    ======================================================================
-    [CRITICAL FINANCIAL INFRASTRUCTURE MUTATION — HITL CONFIRMATION REQUIRED]
-    GOOGLE ADS API MUTATION & CONSEQUENCE VERIFICATION CARD
-    ======================================================================
-    Tier / Class  : Tier 1 — Budgeting & Billing
-    Customer ID   : 1234567890
-    Operation     : CampaignBudgetService.mutate_campaign_budgets on customers/1234567890/campaignBudgets/987654321
-    Payload-Bound : Customer ID(s): 1234567890 | Monetary Fields: amount_micros=$75.00 (75000000 micros)
-    Batch Exposure: Currency: USD | Aggregate Batch Spend: $75.00 (75000000 micros) | 30.4x Max Monthly Exposure: $2,280.00
-    Financial Txn : YES (explicit monetary/spend/billing impact disclosure verified; within configured upper limits in config/financial_limits)
-    Mutates Config: ENABLED (execute_mutates = true)
-    Dry-Run Status: PASSED (validate_only=True verified at 2026-12-10T17:45:12.384102+00:00)
-    Request SHA256: a8f0cb339000040f6ac40c8642b42a8ffc82b3e0c10384db5e85710bac197be4
-    Challenge Code: A8F0CB (Tier 1 receipt confirmation token)
-    Before State  : $50.00/day (50,000,000 micros) — Campaign "Q4 Search Brand" (ENABLED, 3 active Ad Groups, 9 active Ads)
-    After State   : $75.00/day (75,000,000 micros)
-    Reversibility : REVERSIBLE
-    Consequences  :
-      - Daily budget increases by +$25.00/day (+50.0%), from $50.00/day to $75.00/day
-      - Maximum monthly spend exposure rises from $1,520.00/month to $2,280.00/month (daily_budget * 30.4)
-      - Budget change exceeds 20% and may trigger Smart Bidding learning phase fluctuations
-    ======================================================================
-    NEXT STEP: Present this card to the user and obtain explicit confirmation
-    before running with --execute (or run --reject on denial).
-    ======================================================================
+    ╔══════════════════════════════════════════════════════════════════════════════════╗
+    ║    [CRITICAL FINANCIAL INFRASTRUCTURE MUTATION — HITL CONFIRMATION REQUIRED]     ║
+    ║             GOOGLE ADS API MUTATION & CONSEQUENCE VERIFICATION CARD              ║
+    ╠══ TARGET & CLASSIFICATION ═══════════════════════════════════════════════════════╣
+    ║ Tier / Class  : Tier 1 — Budgeting & Billing                                     ║
+    ║ Customer ID   : 1234567890                                                       ║
+    ║ Operation     : CampaignBudgetService.mutate_campaign_budgets on                 ║
+    ║                 customers/1234567890/campaignBudgets/987654321                   ║
+    ╟── PAYLOAD & FINANCIAL IMPACT ────────────────────────────────────────────────────╢
+    ║ Payload-Bound : Customer ID(s): 1234567890                                       ║
+    ║                 Monetary Fields: amount_micros=USD 75.00 (75000000 micros)       ║
+    ║ Batch Exposure: Currency: USD                                                    ║
+    ║                 Aggregate Batch Spend: USD 75.00 (75000000 micros)               ║
+    ║                 30.4x Max Monthly Exposure: USD 2,280.00                         ║
+    ║ Financial Txn : YES (explicit monetary/spend/billing impact disclosure verified; ║
+    ║                 within configured upper limits in config/financial_limits)       ║
+    ╟── PROPOSED CHANGE ───────────────────────────────────────────────────────────────╢
+    ║ Before State  : $50.00/day (50,000,000 micros) — Campaign "Q4 Search Brand"      ║
+    ║                 (ENABLED, 3 active Ad Groups, 9 active Ads)                      ║
+    ║ After State   : $75.00/day (75,000,000 micros)                                   ║
+    ║ Reversibility : REVERSIBLE                                                       ║
+    ╟── CONSEQUENCES ──────────────────────────────────────────────────────────────────╢
+    ║   - Daily budget increases by +$25.00/day (+50.0%), from $50.00/day to           ║
+    ║     $75.00/day                                                                   ║
+    ║   - Maximum monthly spend exposure rises from $1,520.00/month to $2,280.00/month ║
+    ║     (daily_budget * 30.4)                                                        ║
+    ║   - Budget change exceeds 20% and may trigger Smart Bidding learning phase       ║
+    ║     fluctuations                                                                 ║
+    ╟── VERIFICATION & RECEIPT ────────────────────────────────────────────────────────╢
+    ║ Mutates Config: ENABLED (execute_mutates = true)                                 ║
+    ║ Dry-Run Status: PASSED (validate_only=True verified at                           ║
+    ║                 2026-12-10T17:45:12.384102+00:00)                                ║
+    ║ Request SHA256: a8f0cb339000040f6ac40c8642b42a8ffc82b3e0c10384db5e85710bac197be4 ║
+    ║ Challenge Code: A8F0CB (Tier 1 receipt confirmation token)                       ║
+    ╠══════════════════════════════════════════════════════════════════════════════════╣
+    ║ NEXT STEP: Present this card to the user and obtain explicit confirmation before ║
+    ║ running with --execute (or run --reject on denial).                              ║
+    ╚══════════════════════════════════════════════════════════════════════════════════╝
     ```
 
 2.  **Native CLI `PreToolUse` Hook Confirmation Prompt (Step 4 — triggered on `--execute`):**
 
     ```text
-    [CRITICAL FINANCIAL INFRASTRUCTURE MUTATION — HITL CONFIRMATION REQUIRED]
-    ⚠️ GOOGLE ADS LIVE MUTATION VERIFICATION [FINANCIAL TRANSACTION] [Customer ID: 1234567890]
-    • Tier: Tier 1 — Budgeting & Billing
-    • Operation: CampaignBudgetService.mutate_campaign_budgets on customers/1234567890/campaignBudgets/987654321
-    • Payload-Bound: Customer ID(s): 1234567890 | Monetary Fields: amount_micros=$75.00 (75000000 micros)
-    • Change: $50.00/day (50,000,000 micros) — Campaign "Q4 Search Brand" (ENABLED, 3 active Ad Groups, 9 active Ads) -> $75.00/day (75,000,000 micros)
-    • Request SHA256: a8f0cb339000040f6ac40c8642b42a8ffc82b3e0c10384db5e85710bac197be4
-    • Reversibility: REVERSIBLE
-    • Consequences: Daily budget increases by +$25.00/day (+50.0%), from $50.00/day to $75.00/day; Maximum monthly spend exposure rises from $1,520.00/month to $2,280.00/month (daily_budget * 30.4); Budget change exceeds 20% and may trigger Smart Bidding learning phase fluctuations
-    Confirm execution of this live Google Ads API mutation?
+    ╔══════════════════════════════════════════════════════════════════════════════════╗
+    ║    [CRITICAL FINANCIAL INFRASTRUCTURE MUTATION — HITL CONFIRMATION REQUIRED]     ║
+    ║        [!] GOOGLE ADS LIVE MUTATION VERIFICATION [FINANCIAL TRANSACTION]         ║
+    ╠══ MUTATION SUMMARY ══════════════════════════════════════════════════════════════╣
+    ║ Customer ID   : 1234567890                                                       ║
+    ║ Tier          : Tier 1 — Budgeting & Billing                                     ║
+    ║ Operation     : CampaignBudgetService.mutate_campaign_budgets on                 ║
+    ║                 customers/1234567890/campaignBudgets/987654321                   ║
+    ║ Payload-Bound : Customer ID(s): 1234567890                                       ║
+    ║                 Monetary Fields: amount_micros=USD 75.00 (75000000 micros)       ║
+    ║ Before State  : $50.00/day (50,000,000 micros) — Campaign "Q4 Search Brand"      ║
+    ║                 (ENABLED, 3 active Ad Groups, 9 active Ads)                      ║
+    ║ After State   : $75.00/day (75,000,000 micros)                                   ║
+    ║ Reversibility : REVERSIBLE                                                       ║
+    ║ Request SHA256: a8f0cb339000040f6ac40c8642b42a8ffc82b3e0c10384db5e85710bac197be4 ║
+    ╟── CONSEQUENCES ──────────────────────────────────────────────────────────────────╢
+    ║   - Daily budget increases by +$25.00/day (+50.0%), from $50.00/day to           ║
+    ║     $75.00/day                                                                   ║
+    ║   - Maximum monthly spend exposure rises from $1,520.00/month to $2,280.00/month ║
+    ║     (daily_budget * 30.4)                                                        ║
+    ║   - Budget change exceeds 20% and may trigger Smart Bidding learning phase       ║
+    ║     fluctuations                                                                 ║
+    ╠══════════════════════════════════════════════════════════════════════════════════╣
+    ║ Confirm execution of this live Google Ads API mutation?                          ║
+    ╚══════════════════════════════════════════════════════════════════════════════════╝
     ```
+
+    Tier 0/1 and live MCP mutation cards use double-line borders (`╔═╗`), while
+    Tier 2/3 and compact `force_ask` confirmation notices (such as protected
+    config edits or `--record-only` receipts) use single-line borders (`┌─┐`).
+    When `run_mutation.py` prints to a terminal encoding that cannot represent
+    Unicode box-drawing characters (such as `cp1252`), it falls back to aligned
+    ASCII borders (`+`, `=`, `-`, `|`).
 
 *   **Conditional Financial Alerts:** If `--after` prose disagrees with the
     actual RPC `*_micros` payload (for example, micro-unit drift) or omits
     monetary values, `Payload-Bound` appends `[WARNING: CLI PROSE DIFFERS FROM
-    ACTUAL RPC PAYLOAD]` / `[AMOUNT DRIFT: ...]`. Risk heuristics insert a
-    `FINANCIAL RISK ALERT: ...` line directly below `Payload-Bound`.
+    ACTUAL RPC PAYLOAD]` / `[AMOUNT DRIFT: ...]`. Risk heuristics and ATO checks
+    insert a dedicated `[!] ALERTS` section (`FINANCIAL RISK ALERT: ...` /
+    `SECURITY ALERT: ...`) directly below the card header.
 *   **Tier 1 Read-Only Default (`allow_tier1_financial_mutates = false`):**
     Even when `execute_mutates = true`, Tier 1 Financial Services
     (`CampaignBudgetService`, `CustomerBudgetNetworkSettingService`,
@@ -1198,30 +1234,39 @@ After `--dry-run` passes, `run_mutation.py` prints the **Mutation & Consequence
 Verification Card** to your screen:
 
 ```text
-======================================================================
-[CRITICAL FINANCIAL INFRASTRUCTURE MUTATION — HITL CONFIRMATION REQUIRED]
-GOOGLE ADS API MUTATION & CONSEQUENCE VERIFICATION CARD
-======================================================================
-Tier / Class  : Tier 1 — Budgeting & Billing
-Customer ID   : 1234567890
-Operation     : Update CampaignBudget (customers/1234567890/campaignBudgets/98765)
-Payload-Bound : Customer ID(s): 1234567890 | Monetary Fields: amount_micros=$250.00 (250000000 micros)
-Batch Exposure: Currency: USD | Aggregate Batch Spend: $250.00 (250000000 micros) | 30.4x Max Monthly Exposure: $7,600.00
-Financial Txn : YES (explicit monetary/spend/billing impact disclosure verified; within configured upper limits in config/financial_limits)
-Mutates Config: ENABLED (execute_mutates = true)
-Dry-Run Status: PASSED (validate_only=True verified at 2026-10-12T15:30:00+00:00)
-Request SHA256: 8f4e2b9a1c3d5e7f0a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3e5f
-Challenge Code: 8F4E2B (Tier 1 receipt confirmation token)
-Before State  : $50.00/day (50,000,000 micros), Status: ENABLED
-After State   : $250.00/day (250,000,000 micros), Status: ENABLED
-Reversibility : REVERSIBLE
-Consequences  :
-  - Daily budget cap increases by +$200.00/day (+400%)
-  - Max monthly spend exposure increases to ~$7,600.00/mo
-======================================================================
-NEXT STEP: Present this card to the user and obtain explicit confirmation
-before running with --execute (or run --reject on denial).
-======================================================================
+╔══════════════════════════════════════════════════════════════════════════════════╗
+║    [CRITICAL FINANCIAL INFRASTRUCTURE MUTATION — HITL CONFIRMATION REQUIRED]     ║
+║             GOOGLE ADS API MUTATION & CONSEQUENCE VERIFICATION CARD              ║
+╠══ TARGET & CLASSIFICATION ═══════════════════════════════════════════════════════╣
+║ Tier / Class  : Tier 1 — Budgeting & Billing                                     ║
+║ Customer ID   : 1234567890                                                       ║
+║ Operation     : Update CampaignBudget                                            ║
+║                 (customers/1234567890/campaignBudgets/98765)                     ║
+╟── PAYLOAD & FINANCIAL IMPACT ────────────────────────────────────────────────────╢
+║ Payload-Bound : Customer ID(s): 1234567890                                       ║
+║                 Monetary Fields: amount_micros=USD 250.00 (250000000 micros)     ║
+║ Batch Exposure: Currency: USD                                                    ║
+║                 Aggregate Batch Spend: USD 250.00 (250000000 micros)             ║
+║                 30.4x Max Monthly Exposure: USD 7,600.00                         ║
+║ Financial Txn : YES (explicit monetary/spend/billing impact disclosure verified; ║
+║                 within configured upper limits in config/financial_limits)       ║
+╟── PROPOSED CHANGE ───────────────────────────────────────────────────────────────╢
+║ Before State  : $50.00/day (50,000,000 micros), Status: ENABLED                  ║
+║ After State   : $250.00/day (250,000,000 micros), Status: ENABLED                ║
+║ Reversibility : REVERSIBLE                                                       ║
+╟── CONSEQUENCES ──────────────────────────────────────────────────────────────────╢
+║   - Daily budget cap increases by +$200.00/day (+400%)                           ║
+║   - Max monthly spend exposure increases to ~$7,600.00/mo                        ║
+╟── VERIFICATION & RECEIPT ────────────────────────────────────────────────────────╢
+║ Mutates Config: ENABLED (execute_mutates = true)                                 ║
+║ Dry-Run Status: PASSED (validate_only=True verified at                           ║
+║                 2026-10-12T15:30:00+00:00)                                       ║
+║ Request SHA256: 8f4e2b9a1c3d5e7f0a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3e5f ║
+║ Challenge Code: 8F4E2B (Tier 1 receipt confirmation token)                       ║
+╠══════════════════════════════════════════════════════════════════════════════════╣
+║ NEXT STEP: Present this card to the user and obtain explicit confirmation before ║
+║ running with --execute (or run --reject on denial).                              ║
+╚══════════════════════════════════════════════════════════════════════════════════╝
 ```
 
 The assistant explains the effects of the change and **waits for your
@@ -1260,16 +1305,26 @@ python3 skills/execute-mutation/scripts/run_mutation.py \
     CLI**):
 
     ```text
-    [CRITICAL FINANCIAL INFRASTRUCTURE MUTATION — HITL CONFIRMATION REQUIRED]
-    ⚠️ GOOGLE ADS LIVE MUTATION VERIFICATION [FINANCIAL TRANSACTION] [Customer ID: 1234567890]
-    • Tier: Tier 1 — Budgeting & Billing
-    • Operation: Update CampaignBudget (customers/1234567890/campaignBudgets/98765)
-    • Payload-Bound: Customer ID(s): 1234567890 | Monetary Fields: amount_micros=$250.00 (250000000 micros)
-    • Change: $50.00/day (50,000,000 micros), Status: ENABLED -> $250.00/day (250,000,000 micros), Status: ENABLED
-    • Request SHA256: 8f4e2b9a1c3d5e7f0a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3e5f
-    • Reversibility: REVERSIBLE
-    • Consequences: Daily budget cap increases by +$200.00/day (+400%); Max monthly spend exposure increases to ~$7,600.00/mo
-    Confirm execution of this live Google Ads API mutation?
+    ╔══════════════════════════════════════════════════════════════════════════════════╗
+    ║    [CRITICAL FINANCIAL INFRASTRUCTURE MUTATION — HITL CONFIRMATION REQUIRED]     ║
+    ║        [!] GOOGLE ADS LIVE MUTATION VERIFICATION [FINANCIAL TRANSACTION]         ║
+    ╠══ MUTATION SUMMARY ══════════════════════════════════════════════════════════════╣
+    ║ Customer ID   : 1234567890                                                       ║
+    ║ Tier          : Tier 1 — Budgeting & Billing                                     ║
+    ║ Operation     : Update CampaignBudget                                            ║
+    ║                 (customers/1234567890/campaignBudgets/98765)                     ║
+    ║ Payload-Bound : Customer ID(s): 1234567890                                       ║
+    ║                 Monetary Fields: amount_micros=USD 250.00 (250000000 micros)     ║
+    ║ Before State  : $50.00/day (50,000,000 micros), Status: ENABLED                  ║
+    ║ After State   : $250.00/day (250,000,000 micros), Status: ENABLED                ║
+    ║ Reversibility : REVERSIBLE                                                       ║
+    ║ Request SHA256: 8f4e2b9a1c3d5e7f0a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3e5f ║
+    ╟── CONSEQUENCES ──────────────────────────────────────────────────────────────────╢
+    ║   - Daily budget cap increases by +$200.00/day (+400%)                           ║
+    ║   - Max monthly spend exposure increases to ~$7,600.00/mo                        ║
+    ╠══════════════════════════════════════════════════════════════════════════════════╣
+    ║ Confirm execution of this live Google Ads API mutation?                          ║
+    ╚══════════════════════════════════════════════════════════════════════════════════╝
     ```
 2.  **Pre-RPC SHA-256 Check:** When you approve the prompt, `run_mutation.py`
     intercepts `GoogleAdsClient.get_service` and calculates the SHA-256 hash of
@@ -1311,7 +1366,7 @@ Financial transaction amount exceeds the upper limit in `config/financial_limits
 Live mutation attempted while `execute_mutates = false` (default)                                                               | **`deny` (Hard Block)**                         | Blocked before execution with instructions to set `execute_mutates = true` in `config/assistant_config`.
 Live mutation attempted without a valid ($\le 30\text{ min}$) `DRY_RUN_PASSED` receipt                                          | **`deny` (Hard Block)**                         | Blocked before execution with instructions to run `--dry-run` first.
 Script file (`script_sha256`) or RPC request payload (`request_sha256`) changed after dry-run                                   | **`deny` / `BLOCKED_SHA256_MISMATCH`**          | Blocked before any live RPC is sent to Google Ads; writes mismatch to `saved/logs/mutation_audit.jsonl`.
-Valid receipt + `execute_mutates = true` + matching SHA-256 hashes + within financial limits                                    | **`force_ask` (Interactive CLI Prompt)**        | Shows the `⚠️ GOOGLE ADS LIVE MUTATION VERIFICATION` card in the CLI and waits for your approval.
+Valid receipt + `execute_mutates = true` + matching SHA-256 hashes + within financial limits                                    | **`force_ask` (Interactive CLI Prompt)**        | Shows the bordered `[!] GOOGLE ADS LIVE MUTATION VERIFICATION` card in the CLI and waits for your approval.
 
 <!-- mdformat on -->
 

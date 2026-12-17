@@ -5776,6 +5776,256 @@ def test_current_api_service_catalog_tier1_budget_network_lsa_and_mpa_batch(
     assert yt_svc.calls == 0
 
 
+def test_hitl_confirmation_cards_bordered_alignment_and_encoding_fallback(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verifies 4-sided borders, uniform width, section layout, masking alignment, and ASCII fallback across HITL cards."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from config import config_init, hook_guard
+
+    run_mutation = _load_run_mutation_module()
+
+    def _assert_boxed(card: str, *, heavy: bool, ascii_only: bool = False) -> list[str]:
+        lines = card.splitlines()
+        assert len(lines) >= 5, card
+        widths = {run_mutation._card_display_width(ln) for ln in lines}
+        assert len(widths) == 1, f"Uneven card line widths {widths}:\n{card}"
+        if ascii_only:
+            assert lines[0].startswith("+") and lines[0].endswith("+")
+            assert lines[-1].startswith("+") and lines[-1].endswith("+")
+            for ln in lines[1:-1]:
+                assert ln[0] in ("|", "+") and ln[-1] in ("|", "+"), ln
+        elif heavy:
+            assert lines[0].startswith("╔") and lines[0].endswith("╗")
+            assert lines[-1].startswith("╚") and lines[-1].endswith("╝")
+            for ln in lines[1:-1]:
+                assert ln[0] in ("║", "╠", "╟") and ln[-1] in ("║", "╣", "╢"), ln
+        else:
+            assert lines[0].startswith("┌") and lines[0].endswith("┐")
+            assert lines[-1].startswith("└") and lines[-1].endswith("┘")
+            for ln in lines[1:-1]:
+                assert ln[0] in ("│", "╞", "├") and ln[-1] in ("│", "╡", "┤"), ln
+        assert "⚠" not in card
+        return lines
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "assistant_config").write_text(
+        f'api_version = "{CURRENT_API_VERSION}"\n'
+        "execute_mutates = true\n"
+        "allow_tier1_financial_mutates = true\n"
+        "allow_account_access_mutates = true\n",
+        encoding="utf-8",
+    )
+    fin_file = tmp_path / "financial_limits"
+    fin_file.write_text(
+        "CampaignBudgetService.amount_micros = 500000000\n"
+        '[policy]\naccount_currency = "USD"\n',
+        encoding="utf-8",
+    )
+    receipt_path = tmp_path / "last_dry_run.json"
+    monkeypatch.setenv("GOOGLE_ADS_ASSISTANT_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("GOOGLE_ADS_FINANCIAL_LIMITS_FILE", str(fin_file))
+    monkeypatch.setenv("GOOGLE_ADS_MUTATION_RECEIPT_PATH", str(receipt_path))
+    monkeypatch.setenv("GOOGLE_ADS_EXECUTE_MUTATES", "execute_mutates = true")
+    monkeypatch.setenv("GOOGLE_ADS_ALLOW_TIER1_FINANCIAL_MUTATES", "true")
+    monkeypatch.setenv("GOOGLE_ADS_ALLOW_ACCOUNT_ACCESS_MUTATES", "true")
+
+    # 1. Tier 1 dry-run card & PreToolUse hook card use double-line borders (width 84)
+    script = tmp_path / "budget.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    t1_rec = run_mutation.write_dry_run_receipt(
+        customer_id="1234567890",
+        operation_summary="CampaignBudgetService.mutate_campaign_budgets on " + "c" * 70,
+        before_state="$50.00/day\r\n\tLine 2\n\nCampaign テスト Cafe\u0301",
+        after_state="$75.00/day",
+        consequences=["Increases daily budget by +$25.00/day"],
+        reversibility="REVERSIBLE",
+        script_path=str(script),
+        rpc_calls=[
+            {
+                "service": "CampaignBudgetService",
+                "method": "mutate_campaign_budgets",
+                "request_payload": {
+                    "customer_id": "1234567890",
+                    "operations": [{"update": {"amount_micros": 75_000_000}}],
+                },
+            }
+        ],
+        currency_code="USD",
+    )
+    t1_card = t1_rec["rendered_verification_card"]
+    t1_lines = _assert_boxed(t1_card, heavy=True)
+    assert run_mutation._card_display_width(t1_lines[0]) == 84
+    for heading in (
+        "TARGET & CLASSIFICATION",
+        "PAYLOAD & FINANCIAL IMPACT",
+        "PROPOSED CHANGE",
+        "CONSEQUENCES",
+        "VERIFICATION & RECEIPT",
+    ):
+        assert heading in t1_card
+    assert "c" * 70 in t1_card
+
+    ok_h, hook_t1, _ = config_init._verify_dry_run_receipt_for_hook(
+        script_path=str(script), workspace_cwd=str(tmp_path)
+    )
+    assert ok_h is True
+    _assert_boxed(hook_t1, heavy=True)
+    assert "MUTATION SUMMARY" in hook_t1
+    assert "[FINANCIAL TRANSACTION]" in hook_t1
+
+    # 2. Tier 3 card uses single-line borders and expands cleanly for >80-char unbroken tokens
+    fin_file.write_text(
+        "CampaignBudgetService.amount_micros = 500000000\n",
+        encoding="utf-8",
+    )
+    long_tok = "https://example.com/" + "x" * 90
+    t3_rec = run_mutation.write_dry_run_receipt(
+        customer_id="1234567890",
+        operation_summary=f"CampaignLabelService.mutate_campaign_labels {long_tok}",
+        before_state="No label",
+        after_state="Label attached",
+        consequences=["Attaches organizational label"],
+        reversibility="REVERSIBLE",
+        script_path=str(script),
+    )
+    t3_lines = _assert_boxed(t3_rec["rendered_verification_card"], heavy=False)
+    assert long_tok in t3_rec["rendered_verification_card"]
+    assert run_mutation._card_display_width(t3_lines[0]) > 84
+    ok_t3, hook_t3, _ = config_init._verify_dry_run_receipt_for_hook(
+        script_path=str(script), workspace_cwd=str(tmp_path)
+    )
+    assert ok_t3 is True
+    _assert_boxed(hook_t3, heavy=False)
+
+    # 3. Tier 0 ATO card + stored email-masked card + hook ATO card keep aligned borders
+    ato_rec = run_mutation.write_dry_run_receipt(
+        customer_id="1234567890",
+        operation_summary="CustomerUserAccessInvitationService invite",
+        before_state="none",
+        after_state="pending",
+        consequences=["Invites user with ADMIN role"],
+        reversibility="REVERSIBLE",
+        script_path=str(script),
+        rpc_calls=[
+            {
+                "service": "CustomerUserAccessInvitationService",
+                "method": "mutate_customer_user_access_invitation",
+                "request_payload": {
+                    "customer_id": "1234567890",
+                    "operation": {
+                        "create": {
+                            "email_address": "alexandra.longname@example.com",
+                            "access_role": "ADMIN",
+                        }
+                    },
+                },
+            }
+        ],
+    )
+    _assert_boxed(ato_rec["rendered_verification_card"], heavy=True)
+    assert "[!] ALERTS" in ato_rec["rendered_verification_card"]
+    stored_ato = json.loads(receipt_path.read_text(encoding="utf-8"))
+    _assert_boxed(stored_ato["rendered_verification_card"], heavy=True)
+    assert "a***@example.com" in stored_ato["rendered_verification_card"]
+    assert "alexandra.longname@example.com" not in stored_ato["rendered_verification_card"]
+    ok_ato, hook_ato, _ = config_init._verify_dry_run_receipt_for_hook(
+        script_path=str(script), workspace_cwd=str(tmp_path)
+    )
+    assert ok_ato is True
+    _assert_boxed(hook_ato, heavy=True)
+    assert "[!] ALERTS" in hook_ato
+
+    # 4. Encoding fallbacks: utf-8, cp1252, ascii, and unknown codec
+    simple_card = run_mutation.format_verification_card(
+        {
+            "customer_id": "1234567890",
+            "operation_summary": "CampaignLabelService.mutate_campaign_labels",
+            "before_state": "none",
+            "after_state": "labeled",
+            "consequences": [],
+            "reversibility": "REVERSIBLE",
+            "request_sha256": "a" * 64,
+            "timestamp_iso": "2026-12-17T00:00:00+00:00",
+        }
+    )
+    assert "(none specified)" in simple_card
+    assert run_mutation._to_printable_card(simple_card, "utf-8") == simple_card
+    cp_card = run_mutation._to_printable_card(simple_card, "cp1252")
+    cp_card.encode("cp1252")
+    _assert_boxed(cp_card, heavy=False, ascii_only=True)
+    assert "—" in cp_card
+    ascii_card = run_mutation._to_printable_card(simple_card, "ascii")
+    ascii_card.encode("ascii")
+    _assert_boxed(ascii_card, heavy=False, ascii_only=True)
+    unk_card = run_mutation._to_printable_card(simple_card, "no-such-codec-xyz")
+    _assert_boxed(unk_card, heavy=False, ascii_only=True)
+
+    # 5. Subprocess --dry-run under PYTHONIOENCODING=cp1252 succeeds with ASCII box borders
+    repo_root = Path(__file__).resolve().parent.parent
+    runner = (
+        repo_root
+        / "plugins"
+        / "google-ads-api-developer-assistant"
+        / "skills"
+        / "execute-mutation"
+        / "scripts"
+        / "run_mutation.py"
+    )
+    sub_env = dict(os.environ)
+    sub_env["PYTHONIOENCODING"] = "cp1252"
+    sub_env["GOOGLE_ADS_MUTATION_AUDIT_LOG"] = str(tmp_path / "audit.jsonl")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(runner),
+            "--script",
+            str(script),
+            "--dry-run",
+            "--record-only",
+            "--customer-id",
+            "1234567890",
+            "--operation",
+            "CampaignLabelService.mutate_campaign_labels",
+            "--consequences",
+            "Adds label",
+        ],
+        capture_output=True,
+        env=sub_env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("cp1252", errors="replace")
+    sub_out = proc.stdout.decode("cp1252").strip()
+    _assert_boxed(sub_out, heavy=False, ascii_only=True)
+
+    # 6. Compact force_ask cards in config_init and hook_guard (including MCP live write)
+    dec_cfg, rsn_cfg = config_init.evaluate_mutation_guard(
+        "python3 config/config_init.py --execute-mutates true",
+        workspace_cwd=str(tmp_path),
+    )
+    assert dec_cfg == "force_ask" and rsn_cfg is not None
+    _assert_boxed(rsn_cfg, heavy=False)
+
+    dec_mcp, rsn_mcp = hook_guard._evaluate_mcp_guard(
+        "create_ad_group",
+        {"customer_id": "1234567890", "execute": True, "status": "PAUSED"},
+        {},
+    )
+    assert dec_mcp == "force_ask" and rsn_mcp is not None
+    _assert_boxed(rsn_mcp, heavy=True)
+    assert "create_ad_group" in rsn_mcp and "PAUSED" in rsn_mcp
+
+    compact_blank = hook_guard._format_confirm_card(
+        "SAMPLE NOTICE", ["First line\n\nSecond line"]
+    )
+    _assert_boxed(compact_blank, heavy=False)
+
+
+
 
 
 
