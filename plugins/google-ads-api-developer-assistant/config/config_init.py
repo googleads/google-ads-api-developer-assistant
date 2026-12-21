@@ -5232,10 +5232,9 @@ def _glob_hits_protected_basenames(
 
 
 _FAST_SHELL_WRITE_HINT_RE = re.compile(
-    r">|\b(?:sed|perl|ruby|g?awk|[mn]awk|patch|tee|cp|mv|install|ln|rm|truncate|dd|rsync|ed|ex|"
-    r"curl|wget|find|open|write_text|write_bytes|unlink|shutil|remove|rename|replace|dump|File)\b"
-    r"|\b(?:writeFile|appendFile)",
-    re.IGNORECASE,
+    r"\b(?:(?:sed|perl|ruby|g?awk|[mn]awk|patch|tee|cp|mv|install|ln|rm|truncate|dd|rsync|ed|ex|"
+    r"curl|wget|find|open|write_text|write_bytes|unlink|shutil|remove|rename|replace|dump|file)\b"
+    r"|writefile|appendfile)"
 )
 _PROTECTED_BASENAME_WORD_RES: Dict[str, re.Pattern] = {
     b: re.compile(r"(?<![\w.-])" + re.escape(b) + r"(?![\w.-])", re.IGNORECASE)
@@ -5259,10 +5258,10 @@ def _protected_shell_write_decision(
     if not cmd:
         return None
     norm_cmd = cmd if _normalized else _normalize_shell_obfuscation(cmd)
-    if not _FAST_SHELL_WRITE_HINT_RE.search(norm_cmd):
+    norm_lower = norm_cmd.lower()
+    if ">" not in norm_cmd and not _FAST_SHELL_WRITE_HINT_RE.search(norm_lower):
         return None
     has_glob = "*" in norm_cmd or "?" in norm_cmd or "[" in norm_cmd
-    norm_lower = norm_cmd.lower()
     if not has_glob and not any(b in norm_lower for b in _PROTECTED_CONFIG_BASENAMES_LOWER):
         return None
     named = sorted(b for b in _PROTECTED_CONFIG_BASENAMES if b.lower() in norm_lower)
@@ -5421,7 +5420,16 @@ def _protected_credential_shell_read_decision(
     has_glob = "*" in norm_cmd or "?" in norm_cmd or "[" in norm_cmd
     has_literal_cred = any(b in norm_lower for b in _PROTECTED_CREDENTIAL_FILES_LOWER_TUPLE)
     has_cred_dir_or_secret = bool(
-        _CRED_DIR_READER_RE.search(" " + norm_cmd)
+        (
+            has_glob
+            or "config" in norm_lower
+            or ".gemini" in norm_lower
+            or ".claude" in norm_lower
+            or "token" in norm_lower
+            or "secret" in norm_lower
+            or "key" in norm_lower
+        )
+        and _CRED_DIR_READER_RE.search(" " + norm_cmd)
         and (
             _CRED_DIR_TOKEN_RE.search(norm_cmd)
             or _CRED_SECRET_KEY_SEARCH_RE.search(norm_cmd)
@@ -5650,7 +5658,7 @@ def _is_direct_rest_mutate_cmd(cmd: str, _normalized: bool = False) -> bool:
         return False
     norm = cmd if _normalized else _normalize_shell_obfuscation(cmd)
     lowered = norm.lower()
-    if _LOOPBACK_A2A_SIDECAR_RE.search(norm):
+    if (":8900" in lowered or "/v1/a2a/tasks" in lowered) and _LOOPBACK_A2A_SIDECAR_RE.search(norm):
         return True
     if "googleads.googleapis.com" in lowered:
         if _DIRECT_REST_MUTATE_RE.search(norm) or _DIRECT_REST_ACTION_RE.search(norm):
@@ -5670,7 +5678,12 @@ def _is_direct_rest_mutate_cmd(cmd: str, _normalized: bool = False) -> bool:
                 )
             ):
                 return True
-    if not any(tok in lowered for tok in ("curl", "wget", "http", "xh")):
+    if (
+        "curl" not in lowered
+        and "wget" not in lowered
+        and "http" not in lowered
+        and "xh" not in lowered
+    ):
         return False
     if _HTTP_CLIENT_RE.search(norm) and _DIRECT_REST_ACTION_RE.search(norm):
         if "googleads" in lowered or "$" in cmd:
@@ -7022,7 +7035,17 @@ def evaluate_mutation_guard(
     effective_cmd = norm_cmd + ("\n" + "\n".join(sh_blobs) if sh_blobs else "")
 
     # Inspect PHP / Ruby / JS / TS / Go / Java / C# scripts for direct Google Ads API mutations
-    if any(ext in effective_cmd for ext in (".php", ".rb", ".js", ".mjs", ".cjs", ".ts", ".go", ".java", ".cs")):
+    if (
+        ".php" in effective_cmd
+        or ".rb" in effective_cmd
+        or ".js" in effective_cmd
+        or ".mjs" in effective_cmd
+        or ".cjs" in effective_cmd
+        or ".ts" in effective_cmd
+        or ".go" in effective_cmd
+        or ".java" in effective_cmd
+        or ".cs" in effective_cmd
+    ):
         for non_py_grp in _NON_PY_SCRIPT_ARG_RE.findall(effective_cmd):
             np_cand = non_py_grp[0] or non_py_grp[1] or non_py_grp[2]
             if not np_cand:
@@ -7079,14 +7102,22 @@ def evaluate_mutation_guard(
                 "or Python environment-injection flag is prohibited.",
             )
 
-    if not extensionless_py and not any(
-        tok in effective_cmd
-        for tok in ("python", "python3", "run_mutation.py", ".py", "pytest")
-    ) and not re.search(r"(?:^|[;&|\n(\s])py(?:\.exe)?(?:\s+-\d+(?:\.\d+)?)?\s+", effective_cmd):
+    if (
+        not extensionless_py
+        and "python" not in effective_cmd
+        and ".py" not in effective_cmd
+        and "pytest" not in effective_cmd
+        and not re.search(r"(?:^|[;&|\n(\s])py(?:\.exe)?(?:\s+-\d+(?:\.\d+)?)?\s+", effective_cmd)
+    ):
         return "allow", None
 
     # Only short-circuit safe test suites and linters when EVERY chained segment is verified safe
-    if any(t in effective_lower for t in ("pytest", "ruff", "mypy", "flake8")):
+    if (
+        "pytest" in effective_lower
+        or "ruff" in effective_lower
+        or "mypy" in effective_lower
+        or "flake8" in effective_lower
+    ):
         segments = _split_shell_segments(effective_cmd)
         if segments and all(_is_safe_test_or_linter_segment(seg, effective_ws) for seg in segments):
             return "allow", None
@@ -7202,11 +7233,16 @@ def evaluate_mutation_guard(
                 else candidate
             )
             resolved_ro: Optional[str] = None
-            for sdir in (effective_ws, *cd_dirs):
-                cand_res = _resolve_candidate_script_path(expanded_ro, sdir)
-                if cand_res and os.path.isfile(cand_res):
-                    resolved_ro = cand_res
-                    break
+            if expanded_ro:
+                if os.path.isfile(expanded_ro):
+                    resolved_ro = expanded_ro
+                elif (effective_ws or cd_dirs) and not os.path.isabs(expanded_ro):
+                    for sdir in (effective_ws, *cd_dirs):
+                        if sdir:
+                            ws_cand = os.path.join(sdir, expanded_ro)
+                            if os.path.isfile(ws_cand):
+                                resolved_ro = ws_cand
+                                break
             if resolved_ro is not None:
                 if _is_trusted_plugin_script(resolved_ro):
                     continue
@@ -7303,9 +7339,12 @@ def evaluate_mutation_guard(
     combined_code = code_blobs[0] if len(code_blobs) == 1 else "\n".join(code_blobs)
     uncommented_code = _COMMENT_LINE_RE.sub("", combined_code) if "#" in combined_code else combined_code
 
-    has_mutation_call = bool(MUTATION_CALL_PATTERN.search(uncommented_code))
+    has_mutation_call = (
+        "(" in uncommented_code or "=" in uncommented_code
+    ) and bool(MUTATION_CALL_PATTERN.search(uncommented_code))
     has_mutation_attr_ref = (
         not has_mutation_call
+        and bool(file_code_blobs or inline_c_blobs)
         and _has_mutation_attr_reference(file_code_blobs + inline_c_blobs)
     )
     if not has_mutation_call and not has_mutation_attr_ref:

@@ -2110,13 +2110,19 @@ class TestPerformanceRegressions:
 
         monkeypatch.setattr(inspect_object.glob, "glob", forbid_glob)
 
-        # Warm memory cache check + timing
+        # Warm memory cache check + timing (allow extra headroom under Python 3.11
+        # sys.settrace line-coverage instrumentation, which traces every loop iteration).
+        import sys
+
         start = time.perf_counter()
         for _ in range(200):
             res_mem = inspect_object.get_available_types("v99")
         elapsed = time.perf_counter() - start
         assert res_mem == res1
-        assert elapsed < 0.05, f"In-memory get_available_types() cache regressed: {elapsed:.4f}s"
+        budget = 0.15 if sys.gettrace() is not None else 0.05
+        assert elapsed < budget, (
+            f"In-memory get_available_types() cache regressed: {elapsed:.4f}s (budget {budget:.2f}s)"
+        )
 
         # Warm disk cache check (clear in-memory cache, verify disk cache hits without globbing)
         inspect_object._AVAILABLE_TYPES_CACHE.clear()
@@ -2178,6 +2184,25 @@ class TestPerformanceRegressions:
         refreshed_disk = inspect_object.get_available_types("v99")
         assert "NewMinorReleaseEnum" in refreshed_disk
         assert "NewMinorReleaseView" in refreshed_disk
+
+        # Updating google/ads/googleads/__init__.py (where SDK VERSION lives) or
+        # removing a watched subdir also refreshes the cached stamp cleanly.
+        import shutil
+
+        pkg_init = v_dir.parent / "__init__.py"
+        pkg_init.write_text('VERSION = "99.1.0"\n', encoding="utf-8")
+        common_dir = v_dir / "common"
+        common_dir.mkdir()
+        init_ts = new_ts + 5000.0
+        os.utime(pkg_init, (init_ts, init_ts))
+        os.utime(common_dir, (old_ts, old_ts))
+        os.utime(v_dir, (old_ts + 1.0, old_ts + 1.0))
+        assert inspect_object._compute_types_dir_stamp(str(v_dir)) == round(init_ts, 3)
+
+        shutil.rmtree(common_dir)
+        os.utime(v_dir, (old_ts + 1.0, old_ts + 1.0))
+        assert inspect_object._compute_types_dir_stamp(str(v_dir)) == round(init_ts, 3)
+        assert inspect_object._compute_types_dir_stamp(str(v_dir / "missing")) == 0.0
 
     def test_sync_client_libs_parallel_github_fetches(self, tmp_path, monkeypatch):
         import threading
@@ -2256,6 +2281,8 @@ class TestPerformanceRegressions:
             pattern_obj = getattr(cfg_init, attr, None)
             assert isinstance(pattern_obj, re.Pattern), f"Missing pre-compiled regex {attr} in config_init.py"
 
+        import sys
+
         start = time.perf_counter()
         for _ in range(500):
             decision, _ = cfg_init.evaluate_mutation_guard(
@@ -2263,7 +2290,12 @@ class TestPerformanceRegressions:
             )
             assert decision == "allow"
         elapsed = time.perf_counter() - start
-        assert elapsed < 0.10, f"evaluate_mutation_guard() hot path regressed: {elapsed:.4f}s for 500 calls"
+        # Python 3.11 run_coverage.py uses sys.settrace (per-line Python callback on every
+        # iteration), unlike Python 3.12+ sys.monitoring which disables lines after first hit.
+        budget = 0.25 if sys.gettrace() is not None else 0.10
+        assert elapsed < budget, (
+            f"evaluate_mutation_guard() hot path regressed: {elapsed:.4f}s for 500 calls (budget {budget:.2f}s)"
+        )
 
     def test_detect_system_package_version(self, monkeypatch):
         # Test detection via importlib.metadata

@@ -113,7 +113,7 @@ def _resolve_active_api_version(explicit: Optional[str] = None) -> str:
     """
     clean = str(explicit or "").strip().lower()
     if clean:
-        if not re.fullmatch(r"v?\d+", clean):
+        if not _API_VER_RE.fullmatch(clean):
             raise ValueError(
                 f"Invalid Google Ads API version {explicit!r}: expected 'vN'."
             )
@@ -249,13 +249,25 @@ def check_version_parity() -> None:
 
 _CLASS_DEF_RE = re.compile(r"^class\s+([A-Za-z0-9_]+)\b", re.MULTILINE)
 _NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]")
+_API_VER_RE = re.compile(r"v?\d+")
 _AVAILABLE_TYPES_CACHE: dict[tuple[str, float], dict[str, str]] = {}
-_PROTO_TYPES_SUBDIRS = (
-    ("common", "types"),
-    ("enums", "types"),
-    ("errors", "types"),
-    ("resources", "types"),
-    ("services", "types"),
+_STAMP_PATHS_CACHE: dict[tuple[str, float], tuple[str, ...]] = {}
+_PROTO_SUBDIRS = ("common", "enums", "errors", "resources", "services")
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_PY_LIB_REL = "client_libs/google-ads-python"
+_PY_LIB_REL_OS = os.path.join("client_libs", "google-ads-python")
+_PLUGIN_PY_LIB = os.path.abspath(
+    os.path.join(_SCRIPT_DIR, "..", "..", "..", _PY_LIB_REL_OS)
+)
+_PARENT_PY_LIB = os.path.abspath(
+    os.path.join(_SCRIPT_DIR, "..", "..", "..", "..", _PY_LIB_REL_OS)
+)
+_GADS_PKG_REL = os.path.join("google", "ads", "googleads")
+_HOME_PY_LIBS = (
+    "~/.gemini/config/plugins/"
+    f"google-ads-api-developer-assistant/{_PY_LIB_REL}",
+    "~/.claude/plugins/google-ads-assistant-local/plugins/"
+    f"google-ads-api-developer-assistant/{_PY_LIB_REL}",
 )
 
 
@@ -264,52 +276,86 @@ def _compute_types_dir_stamp(v_dir: str) -> float:
 
     In-place minor API updates add or update files under ``<v_dir>/*/types``
     and package metadata without modifying the top-level ``<v_dir>`` directory
-    mtime. Checking these fixed paths avoids globbing on warm cache hits while
-    invalidating caches cleanly across minor releases.
+    mtime. Existing watched paths are cached per ``(v_dir, root_mtime)`` so
+    warm cache hits avoid repeated path joins, ``abspath`` calls, and missing-
+    file ``OSError``s (noticeable on Windows NTFS and under ``sys.settrace``).
     """
-    mtimes: list[float] = []
-    candidates = [
-        v_dir,
-        *(os.path.join(v_dir, *parts) for parts in _PROTO_TYPES_SUBDIRS),
-        os.path.abspath(os.path.join(v_dir, "..", "version.py")),
-        os.path.abspath(
-            os.path.join(v_dir, "..", "..", "..", "..", "pyproject.toml")
-        ),
-    ]
-    for path in candidates:
+    _stat = os.stat
+    try:
+        max_mtime = _stat(v_dir).st_mtime
+    except OSError:
+        return 0.0
+
+    stamp_key = (v_dir, max_mtime)
+    watched = _STAMP_PATHS_CACHE.get(stamp_key)
+    if watched is not None:
         try:
-            mtimes.append(os.path.getmtime(path))
+            for path in watched:
+                mt = _stat(path).st_mtime
+                if mt > max_mtime:
+                    max_mtime = mt
+            return round(max_mtime, 3)
+        except OSError:
+            _STAMP_PATHS_CACHE.pop(stamp_key, None)
+
+    existing: list[str] = []
+    for sub in _PROTO_SUBDIRS:
+        sub_dir = os.path.join(v_dir, sub)
+        types_dir = os.path.join(sub_dir, "types")
+        try:
+            mt = _stat(types_dir).st_mtime
+            existing.append(types_dir)
+        except OSError:
+            try:
+                mt = _stat(sub_dir).st_mtime
+                existing.append(sub_dir)
+            except OSError:
+                continue
+        if mt > max_mtime:
+            max_mtime = mt
+
+    gads_dir = os.path.dirname(v_dir)
+    for meta_path in (
+        os.path.join(gads_dir, "__init__.py"),
+        os.path.normpath(
+            os.path.join(gads_dir, "..", "..", "..", "pyproject.toml")
+        ),
+    ):
+        try:
+            mt = _stat(meta_path).st_mtime
         except OSError:
             continue
-    return round(max(mtimes), 3) if mtimes else 0.0
+        existing.append(meta_path)
+        if mt > max_mtime:
+            max_mtime = mt
+
+    _STAMP_PATHS_CACHE[stamp_key] = tuple(existing)
+    return round(max_mtime, 3)
 
 
 def get_available_types(api_version: str) -> dict[str, str]:
     """Finds all available message and enum type names and their file paths."""
     version_clean = _normalize_api_version(api_version)
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    py_lib_rel = "client_libs/google-ads-python"
-    candidates = (
-        os.path.abspath(py_lib_rel),
-        os.path.abspath(os.path.join(script_dir, f"../../../{py_lib_rel}")),
-        os.path.abspath(os.path.join(script_dir, f"../../../../{py_lib_rel}")),
-        os.path.expanduser(
-            "~/.gemini/config/plugins/"
-            f"google-ads-api-developer-assistant/{py_lib_rel}"
-        ),
-        os.path.expanduser(
-            "~/.claude/plugins/google-ads-assistant-local/plugins/"
-            f"google-ads-api-developer-assistant/{py_lib_rel}"
-        ),
-    )
+    sep = os.sep
+    rel_v = f"{_GADS_PKG_REL}{sep}{version_clean}"
+    isdir = os.path.isdir
     v_dir = None
-    for cand in candidates:
-        cand_v_dir = os.path.join(
-            cand, "google", "ads", "googleads", version_clean
-        )
-        if os.path.isdir(cand_v_dir):
-            v_dir = cand_v_dir
-            break
+    cwd_cand = f"{_PY_LIB_REL_OS}{sep}{rel_v}"
+    if isdir(cwd_cand):
+        v_dir = os.path.abspath(cwd_cand)
+    else:
+        for cand in (_PLUGIN_PY_LIB, _PARENT_PY_LIB):
+            cand_v_dir = f"{cand}{sep}{rel_v}"
+            if isdir(cand_v_dir):
+                v_dir = cand_v_dir
+                break
+        if v_dir is None:
+            expanduser = os.path.expanduser
+            for home_rel in _HOME_PY_LIBS:
+                cand_v_dir = f"{expanduser(home_rel)}{sep}{rel_v}"
+                if isdir(cand_v_dir):
+                    v_dir = cand_v_dir
+                    break
 
     if v_dir is None:
         try:
